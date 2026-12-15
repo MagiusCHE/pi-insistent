@@ -1,11 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { addPolicy, loadPolicy } from "./src/codex.ts";
-import { CONTINUATION, PORTABLE_SECONDS, Run } from "./src/run.ts";
+import { compatible, loadPolicy, PERSISTENT_EFFORT } from "./src/codex.ts";
+import { CONTINUATION, Run } from "./src/run.ts";
+import { budgetLabel, explainBudget, explainLimit } from "./src/status.ts";
 import {
   change,
   COMMANDS,
   DEFAULTS,
-  isMode,
+  type Mode,
+  parseMode,
   restore,
   STATE,
   USAGE,
@@ -15,13 +17,21 @@ const NAME = "pi-insistent";
 
 export default function insistent(pi: ExtensionAPI) {
   let settings = DEFAULTS;
+  let startupMode: Mode | undefined;
   let run: Run | undefined;
   let detach: (() => void)[] = [];
   let last = "";
 
   function mode() {
-    if (run && settings.mode === "codex" && !run.policy) return "codex → adaptive";
-    return settings.mode;
+    if (!run) return settings.mode;
+    if (!run.policy) return "adaptive";
+    if (!run.codex?.requests) return "codex · pending";
+    return run.policy.persistentEffort ? "codex · persistent" : "codex · guidance only";
+  }
+
+  function prepared(active: Run) {
+    const n = active.codex?.requests ?? 0;
+    return `${n} request${n === 1 ? "" : "s"} prepared`;
   }
 
   function footer(ctx: ExtensionContext) {
@@ -33,27 +43,42 @@ export default function insistent(pi: ExtensionAPI) {
     );
   }
 
-  function status(ctx: ExtensionContext) {
-    const budget =
-      settings.minutes !== undefined
-        ? `${settings.minutes} min`
-        : settings.mode === "codex"
-          ? "catalog or 30 min"
-          : `${PORTABLE_SECONDS / 60} min`;
+  async function status(ctx: ExtensionContext, topic?: "status" | "limit" | "budget") {
+    if (!ctx.hasUI) return;
+    if (topic === "limit") return ctx.ui.notify(explainLimit(settings.limit), "info");
+    const selected = settings;
+    const active = run;
+    let policy = active?.policy;
+    if (!active && selected.mode === "on" && compatible(ctx.model)) {
+      policy = await loadPolicy(ctx.model);
+    }
+    if (selected !== settings || active !== run) return;
+    const budget = budgetLabel(settings, policy);
+    if (topic === "budget") return ctx.ui.notify(explainBudget(budget), "info");
+    const label =
+      settings.mode === "off" ? "off" : `on · ${policy ? "codex" : "adaptive"}`;
     const current = run
       ? `${run.used}/${settings.limit} continuations · deadline ${new Date(run.deadline).toISOString()}`
       : last;
-    ctx.ui.notify(
-      [`Pi Insistent: ${mode()} · budget ${budget} · limit ${settings.limit}`, current]
-        .filter(Boolean)
-        .join("\n"),
-      "info",
-    );
+    const effort = policy?.persistentEffort
+      ? `Persistent effort (API: ${PERSISTENT_EFFORT}) · ${active ? prepared(active) : "next prompt"}`
+      : policy
+        ? "Catalog guidance only · Pi effort unchanged"
+        : "";
+    const lines = [
+      `Pi Insistent: ${label} · budget ${budget} · limit ${settings.limit}`,
+      effort,
+      current,
+    ];
+    if (topic === "status")
+      lines.push("For details: /insistent limit or /insistent budget");
+    ctx.ui.notify(lines.filter(Boolean).join("\n"), "info");
   }
 
   function finish(ctx: ExtensionContext, reason: string) {
     if (!run) return;
-    last = `Last prompt: ${mode()} · ${run.used}/${settings.limit} continuations · ${reason}`;
+    const count = run.codex ? ` · ${prepared(run)}` : "";
+    last = `Last prompt: ${mode()} · ${run.used}/${settings.limit} continuations${count} · ${reason}`;
     run = undefined;
     for (const unsubscribe of detach) unsubscribe();
     detach = [];
@@ -62,23 +87,26 @@ export default function insistent(pi: ExtensionAPI) {
 
   pi.registerFlag("insistent", {
     type: "string",
-    description: "Persistence for this invocation: adaptive, codex or off",
+    description: "Automatic persistence for this invocation: on or off",
   });
 
   function restoreBranch(ctx: ExtensionContext) {
     finish(ctx, "branch changed");
     last = "";
     settings = restore(ctx.sessionManager.getBranch());
-    const flag = pi.getFlag("insistent");
-    if (flag !== undefined) {
-      settings = { ...settings, mode: isMode(flag) ? flag : "off" };
-      if (!isMode(flag) && ctx.hasUI)
-        ctx.ui.notify("Usage: --insistent adaptive|codex|off", "warning");
-    }
+    if (startupMode) settings = { ...settings, mode: startupMode };
     footer(ctx);
   }
 
-  pi.on("session_start", (_, ctx) => restoreBranch(ctx));
+  pi.on("session_start", ({ reason }, ctx) => {
+    const flag = pi.getFlag("insistent");
+    startupMode = parseMode(flag, reason === "reload");
+    if (flag !== undefined && !startupMode) {
+      startupMode = "off";
+      if (ctx.hasUI) ctx.ui.notify("Usage: --insistent on|off", "warning");
+    }
+    restoreBranch(ctx);
+  });
   pi.on("session_tree", (_, ctx) => restoreBranch(ctx));
   pi.on("session_shutdown", (_, ctx) => {
     finish(ctx, "session closed");
@@ -86,7 +114,7 @@ export default function insistent(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("insistent", {
-    description: "Adaptive persistence · on, off, adaptive, codex, status, limit, budget",
+    description: "Automatic persistence · on, off, status, limit, budget",
     getArgumentCompletions(prefix) {
       const items = Object.entries(COMMANDS)
         .filter(([name]) => name.startsWith(prefix))
@@ -94,10 +122,14 @@ export default function insistent(pi: ExtensionAPI) {
       return items.length ? items : null;
     },
     async handler(args, ctx) {
-      if (args.trim().toLowerCase() === "status") return status(ctx);
-      const next = change(settings, args);
+      const command = args.trim().toLowerCase();
+      if (command === "status" || command === "limit" || command === "budget") {
+        return status(ctx, command);
+      }
+      const next = change(settings, command);
       if (!next) return ctx.ui.notify(USAGE, "warning");
-      if (!ctx.isIdle() && next.mode !== "off") {
+      const disabling = command === "off" || (!command && next.mode === "off");
+      if (!ctx.isIdle() && !disabling) {
         return ctx.ui.notify(
           "Wait for the prompt to finish, or use /insistent off now.",
           "warning",
@@ -107,7 +139,7 @@ export default function insistent(pi: ExtensionAPI) {
       settings = next;
       pi.appendEntry(STATE, settings);
       footer(ctx);
-      status(ctx);
+      await status(ctx);
     },
   });
 
@@ -115,7 +147,7 @@ export default function insistent(pi: ExtensionAPI) {
     finish(ctx, "superseded");
     if (event.messageType !== "user" || settings.mode === "off") return;
     const selected = settings;
-    const policy = selected.mode === "codex" ? await loadPolicy(ctx.model) : undefined;
+    const policy = await loadPolicy(ctx.model);
     if (selected !== settings || ctx.signal?.aborted) return;
     run = new Run(selected, policy, Date.now());
     footer(ctx);
@@ -183,14 +215,17 @@ export default function insistent(pi: ExtensionAPI) {
     if (policy) {
       detach.push(
         pi.on("before_provider_request", ({ payload }, current) => {
-          if (!run || current.signal?.aborted || Date.now() >= run.deadline) return;
-          return addPolicy(
+          if (!run?.codex || current.signal?.aborted) return;
+          const projected = run.codex.project(
             payload,
             current.model,
             policy,
             run.deadline,
             selected.minutes !== undefined,
+            Date.now(),
           );
+          if (projected && run.codex.requests === 1) footer(current);
+          return projected;
         }),
       );
     }

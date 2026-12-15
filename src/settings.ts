@@ -1,26 +1,26 @@
-export type Mode = "off" | "adaptive" | "codex";
+export type Mode = "off" | "on";
 export interface Settings {
   mode: Mode;
   limit: number;
   minutes?: number;
 }
 
-export const DEFAULTS: Settings = { mode: "off", limit: 3 };
+export const DEFAULTS: Settings = { mode: "off", limit: 10 };
 export const STATE = "pi-insistent:settings";
 export const COMMANDS = {
-  on: "Enable portable adaptive persistence",
-  adaptive: "Use portable guidance without reading the Codex catalog",
-  codex: "Use local Codex guidance when compatible, otherwise adaptive",
+  on: "Enable persistence, including Persistent effort on supported Codex models",
   off: "Stop adding guidance and continuations",
-  status: "Show mode, budget and extra requests",
-  limit: "Set maximum extra requests per prompt (0–20)",
-  budget: "Set a time cap in minutes (1–1440) or restore default",
+  status: "Show detected strategy, budget and extra requests",
+  limit: "Automatic continuations per prompt (0–20). Omit the number for help.",
+  budget: "Time window in minutes (1–1440 or default). Omit the value for help.",
 };
 export const USAGE =
-  "Usage: /insistent [on|adaptive|codex|off|status|limit 0–20|budget 1–1440|budget default]";
+  "Usage: /insistent [on|off|status|limit [0–20]|budget [1–1440|default]]\nUse /insistent limit or /insistent budget for help.";
 
-export function isMode(value: unknown): value is Mode {
-  return value === "off" || value === "adaptive" || value === "codex";
+// Old branches and Pi's in-memory flags on reload can still contain strategy names.
+export function parseMode(value: unknown, allowLegacy = false): Mode | undefined {
+  if (value === "on" || value === "off") return value;
+  if (allowLegacy && (value === "codex" || value === "adaptive")) return "on";
 }
 
 function integer(value: unknown, min: number, max: number): value is number {
@@ -29,7 +29,7 @@ function integer(value: unknown, min: number, max: number): value is number {
   );
 }
 
-// Only restore values we would accept on the command line, never prompt text or paths.
+// Only restore validated settings, never prompt text or paths.
 export function restore(
   branch: readonly { type: string; customType?: string; data?: unknown }[],
 ): Settings {
@@ -37,9 +37,10 @@ export function restore(
     (e) => e.type === "custom" && e.customType === STATE,
   )?.data;
   if (!saved || typeof saved !== "object") return DEFAULTS;
-  const { mode, limit, minutes } = saved as Partial<Settings>;
+  const { mode: stored, limit, minutes } = saved as Partial<Settings>;
+  const mode = parseMode(stored, true);
   if (
-    !isMode(mode) ||
+    !mode ||
     !integer(limit, 0, 20) ||
     (minutes !== undefined && !integer(minutes, 1, 1440))
   )
@@ -49,10 +50,9 @@ export function restore(
 
 export function change(current: Settings, args: string): Settings | undefined {
   const command = args.trim().toLowerCase();
-  if (!command) return { ...current, mode: current.mode === "off" ? "adaptive" : "off" };
-  if (command === "on")
-    return current.mode === "off" ? { ...current, mode: "adaptive" } : current;
-  if (isMode(command)) return { ...current, mode: command };
+  if (!command) return { ...current, mode: current.mode === "off" ? "on" : "off" };
+  const mode = parseMode(command);
+  if (mode) return { ...current, mode };
   if (command === "budget default") return { mode: current.mode, limit: current.limit };
   const match = /^(limit|budget)\s+(\d{1,4})$/.exec(command);
   if (!match) return;

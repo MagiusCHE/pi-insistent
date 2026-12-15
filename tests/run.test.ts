@@ -7,7 +7,7 @@ import { DEFAULTS } from "../src/settings.ts";
 import { answer, boundary, catalog, model } from "./fixtures.ts";
 
 function begin() {
-  const run = new Run({ ...DEFAULTS, mode: "adaptive" }, undefined, 0);
+  const run = new Run({ ...DEFAULTS, mode: "on" }, undefined, 0);
   run.lastAssistant = 123;
   return run;
 }
@@ -54,6 +54,17 @@ test("continuation uses structured evidence, never phrases in normal text", () =
   }
 });
 
+test("Persistent follows the response flag, not the phase of a single message", () => {
+  const final = [signed("final_answer")];
+  assert.ok(unfinished(answer("", { content: final, endTurn: false }), true));
+  assert.equal(unfinished(answer("", { content: final }), true), false);
+  assert.equal(unfinished(answer("", { content: [signed("commentary")] }), true), false);
+  assert.equal(
+    unfinished(answer("", { stopReason: "length", endTurn: false }), true),
+    false,
+  );
+});
+
 test("never reopen failed, cancelled, queued or superseded work", () => {
   const run = begin();
   for (const outcome of ["aborted", "error"] as const) {
@@ -84,7 +95,16 @@ test("the guard catches cycles without counting tool turns against the limit", (
   run.noteTool("read", false);
   assert.ok(run.continuation(event, 4)?.content);
   assert.equal(run.used, 3);
-  assert.match(run.continuation(event, 5)!.stopped!, /limit/);
+});
+
+test("the default allows ten automatic continuations and stops the eleventh", () => {
+  const run = begin();
+  for (let i = 0; i < 10; i++) {
+    const event = boundary(answer(`Update ${i}`, { endTurn: false }));
+    assert.ok(run.continuation(event, i)?.content);
+  }
+  assert.match(run.continuation(boundary(), 10)!.stopped!, /limit/);
+  assert.equal(run.used, 10);
 });
 
 test("adaptive guidance reacts to changes, errors, long tool sequences and compaction once", () => {
@@ -147,7 +167,7 @@ test("incremental models keep a stable request prefix across file checks; compac
 
 test("a rolling catalog deadline can refresh only on active requests, never after expiry or under an explicit cap", () => {
   const policy = parsePolicy(catalog, model.id)!;
-  const settings = { ...DEFAULTS, mode: "codex" as const };
+  const settings = { ...DEFAULTS, mode: "on" as const };
   const rolling = new Run(settings, policy, 0);
   rolling.lastAssistant = 123;
   assert.ok(rolling.continuation(boundary(), 10)?.content);

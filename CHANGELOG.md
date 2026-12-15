@@ -2,7 +2,11 @@
 
 ## [Unreleased]
 
-- Add `/insistent` and `--insistent` for opt-in adaptive persistence, with branch-local settings and visible continuation counts.
-- Adapt verification reminders to tool results and compaction without changing the model, reasoning level or permissions.
-- Resume explicitly unfinished responses within configurable time and continuation limits, respecting cancellation, steering and other extensions.
+## [0.1.0] - 2026-12-15
+
+- Use `/insistent on` or `--insistent on` to select guidance automatically for each prompt. Restore previous `codex` and `adaptive` branch settings as `on` without resetting saved limits or budgets.
+- Explain the current continuation count limit and time window with `/insistent limit` and `/insistent budget` without changing settings.
+- Request Codex Persistent effort (`disabled` on the wire) only for compatible catalog entries that advertise it. Cover both request and in-conversation effort, without changing Pi's thinking selection.
+- Show the detected strategy and prepared request count. Use Codex's tagged guidance, UTC reminders and response-level `end_turn` signal on the Persistent path; retain adaptive checkpoints elsewhere.
+- Resume explicitly unfinished responses with a default limit of 10 automatic continuations per prompt. Respect cancellation, steering and other extensions.
 - Support local Codex model instructions and rolling deadlines on compatible requests, with a portable fallback.

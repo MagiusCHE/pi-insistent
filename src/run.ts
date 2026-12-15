@@ -4,11 +4,17 @@ import type {
   AgentBeforeSettleEvent,
   ContextWithSystemEvent,
 } from "@earendil-works/pi-coding-agent";
-import type { Policy } from "./codex.ts";
+import { CodexTurn, type Policy } from "./codex.ts";
 import type { Settings } from "./settings.ts";
 
 export const CONTINUATION = "pi-insistent:continue";
 export const PORTABLE_SECONDS = 30 * 60;
+
+export function budgetSeconds(settings: Settings, policy?: Policy): number {
+  return settings.minutes !== undefined
+    ? settings.minutes * 60
+    : (policy?.budget?.seconds ?? PORTABLE_SECONDS);
+}
 
 const GUIDANCE = `Pi Insistent — adaptive persistence for this request only.
 Follow the latest user request, including limits on scope, time, cost and changes. Answer simple questions directly. Do not invent extra tasks or permissions.
@@ -27,9 +33,11 @@ function phase(signature: string | undefined): string | undefined {
   }
 }
 
-export function unfinished(message: AssistantMessage): boolean {
+export function unfinished(message: AssistantMessage, persistent = false): boolean {
   if (message.stopReason !== "stop" || message.content.some((c) => c.type === "toolCall"))
     return false;
+  // Codex uses the response-level flag, not the phase of a single text item.
+  if (persistent) return message.endTurn === false;
   if (message.endTurn === true) return false;
   const phases = message.content
     .filter((c) => c.type === "text")
@@ -46,6 +54,7 @@ export function unfinished(message: AssistantMessage): boolean {
 export class Run {
   readonly settings: Settings;
   readonly policy?: Policy;
+  readonly codex?: CodexTurn;
   readonly seconds: number;
   deadline: number;
   private refreshAt?: number;
@@ -63,10 +72,8 @@ export class Run {
   constructor(settings: Settings, policy: Policy | undefined, now: number) {
     this.settings = settings;
     this.policy = policy;
-    this.seconds =
-      settings.minutes !== undefined
-        ? settings.minutes * 60
-        : (policy?.budget?.seconds ?? PORTABLE_SECONDS);
+    if (policy) this.codex = new CodexTurn();
+    this.seconds = budgetSeconds(settings, policy);
     this.deadline = now + this.seconds * 1000;
     this.scheduleRefresh(now);
   }
@@ -130,6 +137,14 @@ export class Run {
     this.refresh(now);
     const active = now < this.deadline;
     if (!active || this.compacted) this.checkpoints.clear();
+    if (this.compacted) this.codex?.resetWindow();
+    // Do not mix our portable checkpoints with the model's own instructions.
+    if (active && this.policy?.persistentEffort) {
+      this.compacted = false;
+      // Pi needs a custom entry to schedule a continuation. Codex needs no
+      // extra user instruction when its own response asked to keep sampling.
+      return messages.filter((m) => m.role !== "custom" || m.customType !== CONTINUATION);
+    }
     let guidance = active
       ? `${GUIDANCE}\nThe persistence window is ${this.seconds} seconds. This is a maximum, not a target.`
       : "Pi Insistent's time window has ended. Wrap up with the current evidence and any remaining blockers; do not extend the task.";
@@ -171,7 +186,7 @@ export class Run {
     if (
       reply?.role !== "assistant" ||
       reply.timestamp !== this.lastAssistant ||
-      !unfinished(reply)
+      !unfinished(reply, this.policy?.persistentEffort && !!this.codex?.requests)
     )
       return;
     if (now >= this.deadline) return { stopped: "time budget reached" };

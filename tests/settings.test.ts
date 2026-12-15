@@ -1,14 +1,35 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { change, DEFAULTS, restore, STATE } from "../src/settings.ts";
+import {
+  change,
+  COMMANDS,
+  DEFAULTS,
+  parseMode,
+  restore,
+  STATE,
+} from "../src/settings.ts";
 
-test("default is off, and a bare toggle or on never opts a new user into local catalog reads", () => {
+test("persistence is off by default; only on and off select its state", () => {
   assert.equal(DEFAULTS.mode, "off");
-  assert.equal(change(DEFAULTS, "")?.mode, "adaptive");
-  assert.equal(change(DEFAULTS, "ON")?.mode, "adaptive");
-  const enabled = change(DEFAULTS, "codex")!;
-  assert.equal(change(enabled, "on")?.mode, "codex");
+  assert.equal(change(DEFAULTS, "")?.mode, "on");
+  const enabled = change(DEFAULTS, "ON")!;
+  assert.equal(enabled.mode, "on");
+  assert.equal(enabled.limit, 10);
+  assert.deepEqual(change(enabled, "on"), enabled);
   assert.equal(change(enabled, "")?.mode, "off");
+  assert.equal(change(enabled, "off")?.mode, "off");
+  assert.deepEqual(Object.keys(COMMANDS), ["on", "off", "status", "limit", "budget"]);
+});
+
+test("legacy strategies are accepted only when restoring, preserving branch overrides", () => {
+  for (const mode of ["adaptive", "codex"]) {
+    assert.equal(parseMode(mode), undefined);
+    assert.equal(change(DEFAULTS, mode), undefined);
+    const data = { mode, limit: 20, minutes: 45 };
+    const saved = restore([{ type: "custom", customType: STATE, data }]);
+    assert.deepEqual(saved, { mode: "on", limit: 20, minutes: 45 });
+    assert.equal(data.mode, mode);
+  }
 });
 
 test("reject ambiguous commands, unbounded budgets and out-of-range counts", () => {
@@ -36,7 +57,7 @@ test("restore the last settings on the current branch; malformed state fails clo
   const entry = {
     type: "custom",
     customType: STATE,
-    data: { mode: "adaptive", limit: 5, minutes: 50 },
+    data: { mode: "on", limit: 5, minutes: 50 },
   };
   assert.equal(restore([]).mode, "off");
   assert.deepEqual(

@@ -12,6 +12,7 @@ export const catalog = {
   models: [
     {
       slug: model.id,
+      supported_reasoning_levels: [{ effort: "max" }, { effort: "persistent" }],
       model_messages: {
         persistent_instructions: "Synthetic model guidance",
         persistent_turn_budget: {

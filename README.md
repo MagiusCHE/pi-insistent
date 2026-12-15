@@ -4,66 +4,85 @@
 
 A [Pi](https://pi.dev) extension for tasks that need follow-through. It reminds the agent to check its work, and can let Pi continue when the model explicitly marks a response as unfinished. A normal final answer ends the task.
 
-Pi Insistent is **off by default**. It does not replace your provider, raise the reasoning effort, grant permissions, or register `/persistent`. This is a Pi extension, not the native Codex Persistent runtime.
+Pi Insistent is **off by default**. Use `/insistent on` once. At each new prompt, it automatically uses local Codex guidance when the selected model supports it and portable guidance otherwise. Switching models needs no extra command.
 
-## Try it
+**On supported Codex models, enabling Insistent changes the reasoning effort sent to the provider.** It does not change Pi's selected thinking level, replace your provider, grant permissions, or register `/persistent`. This is a Pi extension, not the Codex runtime.
 
-From the project directory, with Pi 1.10 and Node.js 22.19 or newer:
+## Install and enable
+
+With Pi 1.10 and Node.js 22.19 or newer:
 
 ```sh
-pi -e .
+pi install npm:@magiusche/pi-insistent
 ```
 
-In Pi:
+In a new Pi session:
 
 ```text
 /insistent on
-/insistent budget 15
-/insistent limit 2
 ```
 
 Now send a normal prompt, for example: “Fix the failing parser test, check the edge cases and show what you ran.” Use `/insistent status` to see the current settings and the active or last prompt's continuation count. `/insistent off` switches the extension off. **Esc** aborts the actual Pi run.
 
-For a single invocation without changing your installation:
+Use `pi update --extensions` to update installed packages. To try a local checkout without installing it, run `pi -e .` from the project directory, or enable it for a single invocation:
 
 ```sh
-pi -e . --insistent adaptive -p "Review the current diff and verify the reported regression."
+pi -e . --insistent on -p "Review the current diff and verify the reported regression."
 ```
-
-After publication, install with `pi install npm:@magiusche/pi-insistent` and update with `pi update --extensions`.
 
 ## Commands
 
-| Command                     | Effect                                                                                              |
-| --------------------------- | --------------------------------------------------------------------------------------------------- |
-| `/insistent`                | Toggle between off and adaptive. Toggling off also exits Codex mode.                                |
-| `/insistent on`             | Enable adaptive mode if off. Leave an already active mode unchanged.                                |
-| `/insistent adaptive`       | Use portable Pi guidance only, with no catalog access.                                              |
-| `/insistent codex`          | Opt into local Codex model guidance on compatible requests. Fall back to adaptive when unavailable. |
-| `/insistent limit N`        | Allow 0–20 automatic continuations per prompt. Default: **3**. Use **0** for guidance only.         |
-| `/insistent budget N`       | Set a fixed time window in minutes (1–1440). No automatic refresh.                                  |
-| `/insistent budget default` | Restore the adaptive 30-minute window or the model's catalog budget.                                |
-| `/insistent status`         | Show the mode, limits and current or last activity.                                                 |
-| `/insistent off`            | Disarm immediately, including while streaming. It cannot retract a request already sent.            |
+| Command                     | Effect                                                                                               |
+| --------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `/insistent`                | Toggle persistence on or off.                                                                        |
+| `/insistent on`             | Enable automatic selection for the current branch.                                                   |
+| `/insistent limit [N]`      | Show the current count limit and help, or set it to 0–20 extra requests per prompt. Default: **10**. |
+| `/insistent budget [N]`     | Show the current time window and help, or set it to 1–1440 minutes without refresh.                  |
+| `/insistent budget default` | Restore the adaptive 30-minute window or the model's catalog budget.                                 |
+| `/insistent status`         | Show the detected strategy (`codex` or `adaptive`), budget, limit and current or last activity.      |
+| `/insistent off`            | Disarm immediately, including while streaming. It cannot retract a request already sent.             |
 
-Settings changed with the command are saved as a Pi custom entry on the **current session branch**, not in a global settings file. `/tree`, resume and reload restore that branch's settings, not an unfinished job. The startup flag `--insistent adaptive`, `--insistent codex` or `--insistent off` overrides the starting mode without itself writing a session entry. Change settings while idle; `status` and `off` are available during a run.
+Settings changed with the command are saved as a Pi custom entry on the **current session branch**, not in a global settings file. `/tree`, resume and reload restore that branch's settings, not an unfinished job. `--insistent on` or `--insistent off` overrides the starting state without itself writing a session entry. Change settings while idle. During a run you can still use `status`, `off`, `limit` and `budget` without a value.
+
+**Upgrading:** Let any running task finish before using `/reload`. Branches saved with `codex` or `adaptive` restore as `on`, with their saved limit and time budget intact. These names are now status labels, not commands.
+
+## Choosing a limit and a budget
+
+You only need `/insistent on`. The other settings are optional. Type `/insistent limit` or `/insistent budget` without a value to see the current setting and examples without changing it.
+
+- **Limit = how many times.** Each time Insistent restarts an unfinished response, it uses one continuation. The initial request and normal tool calls do not count. A higher number allows more attempts but never forces them. Set `/insistent limit 0` to keep reminders without automatic restarts.
+- **Budget = how long.** The clock starts with each new user prompt, not the first continuation. It is not a token or spending cap. Use `/insistent budget default` for the model's catalog window and refresh rules when available, otherwise 30 minutes. Setting a number selects a fixed window and disables refresh.
+
+For example, `/insistent limit 3` and `/insistent budget 15` allow up to three automatic continuations in the first 15 minutes. If the third continuation starts at minute 14, the response can finish after minute 15. A normal final answer stops immediately, even when both allowances remain.
+
+**When should you change them?** Lower `limit` to reduce extra requests, or set a fixed `budget` if you only want them early in the task. If useful work stops too soon, check `/insistent status` before increasing either setting. A higher `limit` won't help if the time window expired, and a longer `budget` won't help if the count ran out.
 
 ## What the extension does
 
 1. **At a new user prompt**, it opens one time window and one continuation counter. It adds request-local guidance about the actual deliverable, verification and when to stop. Idle custom notifications don't start a job.
-2. **During tool use**, it adapts the next request after `write` or `edit`, a tool failure, eight more tool results, or a successful compaction. It does not run a separate evaluator model. Pi retains control of tools, retry policy and compaction.
-3. **Before Pi settles**, it looks at the final projected assistant response. A clean `stop` with Pi's `endTurn: false` (Codex `end_turn: false`), or exclusively `commentary` text signatures without an explicit end, can request one more turn. Final answers, `endTurn: true`, errors, aborts, truncation and tool calls are not restarted. Plain text such as “I will check” is **not** a signal. Providers without these metadata get the guidance and checkpoints, not speculative follow-ups.
-4. **On continuation**, Pi appends a hidden, extension-authored `pi-insistent:continue` message and schedules the next request through `agent_before_settle`. Pi stores that reminder in the session and projects it as user-role context, not a human command or an approval. New user steering, a queued follow-up, a model change or failed compaction disarms the old task. Existing continuation proposals take precedence. Repeating the same update without a successful intervening tool result stops the loop.
+2. **During tool use**, portable guidance reacts to `write` or `edit`, a tool failure, eight more tool results, or a successful compaction. On requests using Codex Persistent effort, the model's own instructions and clock replace those reminders. There is no separate evaluator model. Pi retains control of tools, retry policy and compaction.
+3. **Before Pi settles**, only a clean `stop` is eligible. With Persistent effort, the response-level `end_turn: false` is decisive, even when a text item says `final_answer`. Without that flag a final answer ends the task. The portable fallback also recognizes exclusively `commentary` text signatures without an explicit end, and never reopens a final answer. `endTurn: true`, errors, aborts, truncation and tool calls are not restarted. Plain text such as “I will check” is **not** a signal.
+4. **On continuation**, Pi appends a hidden, extension-authored `pi-insistent:continue` message and schedules the next request through `agent_before_settle`. Pi stores this scheduling marker in the session. Insistent removes it from Persistent requests; on the portable path it is user-role context, not a human command or an approval. New user steering, a queued follow-up, a model change or failed compaction disarms the old task. Existing continuation proposals take precedence. Repeating the same update without a successful intervening tool result stops the loop.
 
 Extra requests may consume time, tokens and quota. The limits govern **only continuations requested by Pi Insistent**. They never kill an in-flight call or stop Pi's ordinary tool loop. No timers run in the background. The extension cannot guarantee correctness or enforce permissions; keep your normal safeguards enabled.
 
-## Optional Codex guidance
+## Automatic Codex detection
 
-`/insistent codex` looks for the exact model slug in `$CODEX_HOME/models_cache.json` (default: `~/.codex/models_cache.json`). It requires Pi's `openai-codex` provider, the `openai-codex-responses` API and the standard ChatGPT backend URL. Only use this option with a trusted local catalog and provider stack.
+When enabled, Pi Insistent checks the local model catalog only for Pi's `openai-codex` provider, the `openai-codex-responses` API and the standard ChatGPT backend URL. It looks for the exact model slug in `$CODEX_HOME/models_cache.json` (default: `~/.codex/models_cache.json`). Enable it only with a trusted local catalog and provider stack.
 
-When available, the adapter adds `model_messages.persistent_instructions` as developer input on the outgoing request. An optional `persistent_turn_budget` provides the instructions, deadline template, window and refresh interval. For example, a 24-hour window with a 12-hour refresh is renewed only on an already scheduled request before expiry. The continuation count never refreshes. An explicit local budget replaces the catalog's time instructions and disables renewal.
+`/insistent status` previews the next prompt while idle. During a task, the footer distinguishes three cases:
 
-No catalog is shipped or downloaded. The extension reads no Codex credentials and does not persist the catalog text in Pi history. Other extensions inspecting outbound payloads can see that text. Missing or malformed data, incompatible models and unexpected request shapes leave the portable guidance in place. Avoid running another persistence controller at the same time: distinct command names do not prevent competing policies.
+- **`codex · persistent`**: the exact catalog entry has non-empty `model_messages.persistent_instructions` and lists `persistent` in `supported_reasoning_levels`. The extension has prepared a matching payload with Persistent effort.
+- **`codex · guidance only`**: the entry supplies instructions but does not advertise that effort. Pi's effort is preserved.
+- **`adaptive`**: no eligible catalog guidance. Only the portable policy runs.
+
+The adapter follows [Codex 0.177.4's mapping](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/openai_models/reasoning_effort.rs#L36-L38): `persistent` is encoded as `disabled` in `reasoning.effort` and active `configuration_update` items. This is not Pi's `off` level. Pi may still show and record `max` because it records its own selection before the payload hook. Changes apply to outgoing requests only. `/insistent off` leaves subsequent requests to Pi.
+
+The adapter sends the model instructions in `<persistent_mode>` and optional `persistent_turn_budget` guidance in `<developer_instructions>` with a UTC deadline. Persistent requests get timestamped clock reminders. For example, a 24-hour window with a 12-hour refresh is renewed only on an already scheduled request before expiry. The continuation count never refreshes. An explicit local budget replaces the catalog's time instructions and disables renewal.
+
+`requests prepared` counts payloads transformed by this extension, not network attempts, server acceptance or continuations. A run can use Persistent effort throughout with **0** continuations. Payload compatibility does not guarantee identical outputs or replicate Codex's tools, execution environment or backend behavior.
+
+No catalog is shipped or downloaded. The extension reads no Codex credentials and does not persist the catalog text in Pi history. Other extensions inspecting outbound payloads can see that text. Unexpected request shapes are left untouched. Avoid running another persistence controller at the same time.
 
 ## Development and release
 
@@ -74,7 +93,7 @@ pnpm test
 pnpm format:check
 ```
 
-The tests use Node's test runner, in-memory Pi sessions, a simulated model transport and temporary directories under `.pi/`. No provider account is required. Pi loads TypeScript directly from `index.ts`.
+The tests use Node's test runner, in-memory Pi sessions and temporary directories under `.pi/`. The Codex integration test exercises Pi's real request serializer and response decoder with a synthetic catalog and an in-memory SSE transport. No provider account or network is required. Pi loads TypeScript directly from `index.ts`.
 
 Add English notes to `CHANGELOG.md` under `[Unreleased]`. `pnpm release -- --version X.Y.Z` updates the version, moves the notes, runs typechecking and tests, then creates a hashed npm tarball and `dist/release-manifest.json`. **Preparation never publishes.**
 
