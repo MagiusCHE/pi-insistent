@@ -1,0 +1,3 @@
+# The SDK's transitive protobufjs dependency works without its install hook.
+allowBuilds:
+  protobufjs: false

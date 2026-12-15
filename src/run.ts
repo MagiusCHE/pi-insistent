@@ -1,0 +1,194 @@
+import { createHash } from "node:crypto";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type {
+  AgentBeforeSettleEvent,
+  ContextWithSystemEvent,
+} from "@earendil-works/pi-coding-agent";
+import type { Policy } from "./codex.ts";
+import type { Settings } from "./settings.ts";
+
+export const CONTINUATION = "pi-insistent:continue";
+export const PORTABLE_SECONDS = 30 * 60;
+
+const GUIDANCE = `Pi Insistent — adaptive persistence for this request only.
+Follow the latest user request, including limits on scope, time, cost and changes. Answer simple questions directly. Do not invent extra tasks or permissions.
+For substantive work, identify the requested outcome, carry it through, and verify it against the acceptance criteria. After a first pass, look for a concrete gap, check the riskiest assumption, and improve the result if warranted. Prefer direct evidence over speculation. If an approach fails, diagnose it and try a materially different safe approach rather than repeating it.
+Before finishing, do the useful in-scope check you would do if asked to keep going. Do not prolong work just to spend a budget. Stop when complete, blocked, asked to stop, or when input or approval is needed. Report actual checks and unresolved limits concisely.`;
+
+function phase(signature: string | undefined): string | undefined {
+  // Pi encodes Responses message phases in v1 text signatures. Other providers
+  // can use opaque strings that we must neither reinterpret nor modify.
+  if (!signature?.startsWith("{")) return;
+  try {
+    const value = JSON.parse(signature);
+    if (value?.v === 1 && typeof value.id === "string") return value.phase;
+  } catch {
+    return;
+  }
+}
+
+export function unfinished(message: AssistantMessage): boolean {
+  if (message.stopReason !== "stop" || message.content.some((c) => c.type === "toolCall"))
+    return false;
+  if (message.endTurn === true) return false;
+  const phases = message.content
+    .filter((c) => c.type === "text")
+    .map((c) => phase(c.textSignature));
+  if (phases.includes("final_answer")) return false;
+  return (
+    message.endTurn === false ||
+    (phases.length > 0 && phases.every((p) => p === "commentary"))
+  );
+}
+
+// A Run spans Pi's low-level tool turns, retries, compactions and settlement
+// continuations. Only a fresh user prompt may open another budget.
+export class Run {
+  readonly settings: Settings;
+  readonly policy?: Policy;
+  readonly seconds: number;
+  deadline: number;
+  private refreshAt?: number;
+  used = 0;
+  userSeen = false;
+  compacted = false;
+  lastAssistant?: number;
+  private changed = false;
+  private failed = false;
+  private tools = 0;
+  private nextReview = 8;
+  private readonly seen = new Set<string>();
+  private readonly checkpoints = new Map<string, string>();
+
+  constructor(settings: Settings, policy: Policy | undefined, now: number) {
+    this.settings = settings;
+    this.policy = policy;
+    this.seconds =
+      settings.minutes !== undefined
+        ? settings.minutes * 60
+        : (policy?.budget?.seconds ?? PORTABLE_SECONDS);
+    this.deadline = now + this.seconds * 1000;
+    this.scheduleRefresh(now);
+  }
+
+  private scheduleRefresh(now: number) {
+    const interval = this.policy?.budget?.refresh;
+    if (interval && this.settings.minutes === undefined)
+      this.refreshAt = now + interval * 1000;
+  }
+
+  // No timer, background wakeup or resurrection of an expired window. Refresh
+  // only when Pi was already going to send a request. Never reset the count.
+  refresh(now: number) {
+    if (this.refreshAt !== undefined && now >= this.refreshAt && now < this.deadline) {
+      this.deadline = now + this.seconds * 1000;
+      this.scheduleRefresh(now);
+    }
+  }
+
+  noteTool(name: string, error: boolean) {
+    this.tools++;
+    this.failed ||= error;
+    this.changed ||= !error && (name === "edit" || name === "write");
+    if (!error) this.seen.clear();
+  }
+
+  private checkpoint(): string {
+    const lines = [];
+    if (this.compacted)
+      lines.push(
+        "After compaction, reconcile the summary with the latest user instructions. Resume from verified progress; do not redo completed work.",
+      );
+    if (this.failed)
+      lines.push(
+        "A tool reported a failure. Check the cause before trying again. A denial is not permission to work around it.",
+      );
+    if (this.changed)
+      lines.push(
+        "Files changed. Check the resulting behavior with a focused test or inspection before claiming success.",
+      );
+    if (this.tools >= this.nextReview) {
+      lines.push(
+        "Progress checkpoint: compare the evidence so far with the requested outcome. Drop low-value detours and address the highest-impact remaining gap.",
+      );
+      this.nextReview = this.tools + 8;
+    }
+    this.failed = this.changed = this.compacted = false;
+    return lines.join("\n");
+  }
+
+  // Never write prompts into the session. For models with incremental system
+  // messages, replay reminders at the same tool boundaries: changing the head
+  // on every edit would invalidate the entire cached prefix on every request.
+  project(
+    messages: ContextWithSystemEvent["messages"],
+    incremental: boolean,
+    now: number,
+  ) {
+    const head = messages[0];
+    if (head?.role !== "system") return messages;
+    this.refresh(now);
+    const active = now < this.deadline;
+    if (!active || this.compacted) this.checkpoints.clear();
+    let guidance = active
+      ? `${GUIDANCE}\nThe persistence window is ${this.seconds} seconds. This is a maximum, not a target.`
+      : "Pi Insistent's time window has ended. Wrap up with the current evidence and any remaining blockers; do not extend the task.";
+    if (active && this.deadline - now <= this.seconds * 100) {
+      guidance +=
+        "\nAt most 10% of the window remains. Prioritize essential checks and close out the task.";
+    }
+    const note = active && this.checkpoint();
+    const tail = messages.at(-1);
+    if (note && incremental && tail?.role === "toolResult") {
+      this.checkpoints.set(`${tail.timestamp}:${tail.toolCallId}`, note);
+    } else if (note) {
+      guidance += `\n${note}`;
+    }
+    const sections = { ...head.sections, pi_insistent: guidance };
+    const projected: typeof messages = [{ ...head, sections }];
+    for (let i = 1; i < messages.length; i++) {
+      const message = messages[i]!;
+      projected.push(message);
+      if (incremental && message.role === "toolResult") {
+        const content = this.checkpoints.get(
+          `${message.timestamp}:${message.toolCallId}`,
+        );
+        if (content)
+          projected.push({ role: "system", content, timestamp: message.timestamp });
+      }
+    }
+    return projected;
+  }
+
+  continuation(event: AgentBeforeSettleEvent, now: number) {
+    if (
+      event.outcome !== "completed" ||
+      event.continue ||
+      event.context.pendingMessages.length
+    )
+      return;
+    const reply = event.context.contextMessages.at(-1);
+    if (
+      reply?.role !== "assistant" ||
+      reply.timestamp !== this.lastAssistant ||
+      !unfinished(reply)
+    )
+      return;
+    if (now >= this.deadline) return { stopped: "time budget reached" };
+    if (this.used >= this.settings.limit)
+      return { stopped: "continuation limit reached" };
+    const visible = reply.content
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("\n")
+      .trim();
+    const fingerprint = createHash("sha256").update(visible).digest("hex");
+    if (this.seen.has(fingerprint))
+      return { stopped: "repeated update without progress" };
+    this.seen.add(fingerprint);
+    this.used++;
+    const remaining = this.settings.limit - this.used;
+    const content = `Pi Insistent: the preceding response was marked unfinished. This is an automated reminder, not user approval. Follow the latest user instructions. Verify remaining work if useful, or finish now if complete, blocked or awaiting approval. Automatic continuations remaining for this prompt: ${remaining}.`;
+    return { content };
+  }
+}
