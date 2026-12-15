@@ -1,4 +1,8 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  BeforeAgentStartCustomEvent,
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { compatible, loadPolicy, PERSISTENT_EFFORT } from "./src/codex.ts";
 import { CONTINUATION, Run } from "./src/run.ts";
 import { budgetLabel, explainBudget, explainLimit } from "./src/status.ts";
@@ -14,6 +18,23 @@ import {
 } from "./src/settings.ts";
 
 const NAME = "pi-insistent";
+const SESSION_MESSAGE = "session-message";
+const REPORT =
+  /^(?:status|progress|update|result|done|blocked|error|found|ack|ok)(?:\s*:|$)/i;
+
+// send_to_session has no task/report field. Keep plain assignments working, but
+// let senders mark informational replies without starting a persistence window.
+function isDelegation(message: BeforeAgentStartCustomEvent["message"]) {
+  if (
+    message.customType !== SESSION_MESSAGE ||
+    message.display !== true ||
+    typeof message.content !== "string"
+  )
+    return false;
+  // The optional reply address is neither an assignment nor proof of authority.
+  const body = message.content.split("<sender_info>", 1)[0]?.trim();
+  return !!body && !REPORT.test(body);
+}
 
 export default function insistent(pi: ExtensionAPI) {
   let settings = DEFAULTS;
@@ -57,8 +78,9 @@ export default function insistent(pi: ExtensionAPI) {
     if (topic === "budget") return ctx.ui.notify(explainBudget(budget), "info");
     const label =
       settings.mode === "off" ? "off" : `on · ${policy ? "codex" : "adaptive"}`;
+    const source = run?.delegated ? "Delegation · " : "";
     const current = run
-      ? `${run.used}/${settings.limit} continuations · deadline ${new Date(run.deadline).toISOString()}`
+      ? `${source}${run.used}/${settings.limit} continuations · deadline ${new Date(run.deadline).toISOString()}`
       : last;
     const effort = policy?.persistentEffort
       ? `Persistent effort (API: ${PERSISTENT_EFFORT}) · ${active ? prepared(active) : "next prompt"}`
@@ -78,7 +100,8 @@ export default function insistent(pi: ExtensionAPI) {
   function finish(ctx: ExtensionContext, reason: string) {
     if (!run) return;
     const count = run.codex ? ` · ${prepared(run)}` : "";
-    last = `Last prompt: ${mode()} · ${run.used}/${settings.limit} continuations${count} · ${reason}`;
+    const source = run.delegated ? "delegation" : "prompt";
+    last = `Last ${source}: ${mode()} · ${run.used}/${settings.limit} continuations${count} · ${reason}`;
     run = undefined;
     for (const unsubscribe of detach) unsubscribe();
     detach = [];
@@ -145,20 +168,26 @@ export default function insistent(pi: ExtensionAPI) {
 
   pi.on("before_agent_start", async (event, ctx) => {
     finish(ctx, "superseded");
-    if (event.messageType !== "user" || settings.mode === "off") return;
+    if (settings.mode === "off") return;
+    const delegated = event.messageType === "custom" && isDelegation(event.message);
+    if (event.messageType !== "user" && !delegated) return;
     const selected = settings;
     const policy = await loadPolicy(ctx.model);
     if (selected !== settings || ctx.signal?.aborted) return;
-    run = new Run(selected, policy, Date.now());
+    run = new Run(selected, policy, Date.now(), delegated);
+    let initialRole: "user" | "custom" | undefined = event.messageType;
     footer(ctx);
 
     // Attach the actionable boundary only while needed. Even a no-op handler
     // makes Pi construct a preview of the entire session on every settlement.
     detach = [
       pi.on("message_start", ({ message }, current) => {
-        if (!run || message.role !== "user") return;
-        if (run.userSeen) finish(current, "user steering or follow-up");
-        else run.userSeen = true;
+        const fromSession =
+          message.role === "custom" && message.customType === SESSION_MESSAGE;
+        if (!run || (message.role !== "user" && !fromSession)) return;
+        // The first user message after a delegation is already steering.
+        if (message.role !== initialRole) finish(current, "steering or follow-up");
+        initialRole = undefined;
       }),
       pi.on("message_end", ({ message }) => {
         if (!run) return;

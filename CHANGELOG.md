@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-15
+
+- Apply the receiving branch's Insistent settings to tasks sent via `send_to_session` while idle. Show delegations in `/insistent status` and keep the original message in Pi history.
+- Skip labelled reports such as `status:`, `done:` and `blocked:`, hidden messages and unrelated custom triggers. Steering and follow-ups disarm the previous task without resetting its budget.
+
 ## [0.1.0] - 2026-12-15
 
 - Use `/insistent on` or `--insistent on` to select guidance automatically for each prompt. Restore previous `codex` and `adaptive` branch settings as `on` without resetting saved limits or budgets.

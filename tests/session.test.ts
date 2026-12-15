@@ -17,6 +17,7 @@ import {
   ModelRuntime,
   SessionManager,
   SettingsManager,
+  type AgentSession,
   type ExtensionAPI,
   type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
@@ -140,6 +141,13 @@ async function setup(
 const progress = () => answer("Checking", { endTurn: false });
 const done = () => answer("Finished", { endTurn: true });
 
+// The control extension sends visible custom messages, optionally with a reply address.
+const delegation = (text: string) => ({
+  customType: "session-message",
+  content: `${text}\n\n<sender_info>{"sessionId":"fixture","sessionName":"Coordinator"}</sender_info>`,
+  display: true,
+});
+
 test("off → on → off: Pi schedules exactly one extra request without a fake user prompt", async (t) => {
   const { session, prompts, branch } = await setup(t, [
     progress(),
@@ -203,14 +211,12 @@ test("Codex policy is request-local; a removed catalog falls back on the next pr
   assert.match(notices.at(-1)!, /Last prompt: adaptive/);
 });
 
-test("Pi's Codex serializer sends Persistent across a pinned effort, then restores Pi's effort", async (t) => {
-  const { session, cwd, notices, branch } = await setup(t, []);
-  await writeFile(join(cwd, "models_cache.json"), JSON.stringify(catalog));
+function captureCodex(session: AgentSession, unfinishedAt: number) {
   // Use the real request builder and response decoder. The in-memory transport
   // never reads credentials or sends a request, even on a failed assertion.
   const bodies: {
     reasoning: { effort: string };
-    input: { type?: string; reasoning?: { effort: string } }[];
+    input: { role?: string; type?: string; reasoning?: { effort: string } }[];
   }[] = [];
   const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } };
   session.agent.streamFunction = (target, context, options) =>
@@ -247,7 +253,7 @@ test("Pi's Codex serializer sends Persistent across a pinned effort, then restor
               id: `resp_${id}`,
               status: "completed",
               output: [item],
-              ...(id === 2 ? { end_turn: false } : {}),
+              ...(id === unfinishedAt ? { end_turn: false } : {}),
             },
           },
         ];
@@ -257,6 +263,13 @@ test("Pi's Codex serializer sends Persistent across a pinned effort, then restor
         );
       },
     });
+  return bodies;
+}
+
+test("Pi's Codex serializer sends Persistent across a pinned effort, then restores Pi's effort", async (t) => {
+  const { session, cwd, notices, branch } = await setup(t, []);
+  await writeFile(join(cwd, "models_cache.json"), JSON.stringify(catalog));
+  const bodies = captureCodex(session, 2);
   await session.setThinkingLevel("xhigh");
   await session.prompt("Before");
   await session.setThinkingLevel("max");
@@ -291,6 +304,185 @@ test("Pi's Codex serializer sends Persistent across a pinned effort, then restor
     /Synthetic model guidance|current_time_reminder|"effort":"disabled"/,
   );
 });
+
+test("an idle send_to_session task gets Persistent on the wire without a human prompt", async (t) => {
+  const { session, cwd, branch, notices } = await setup(t, []);
+  await writeFile(join(cwd, "models_cache.json"), JSON.stringify(catalog));
+  const bodies = captureCodex(session, 1);
+  await session.setThinkingLevel("max");
+  await session.prompt("/insistent on");
+  const task = delegation("Check the parser and report back.");
+  await session.sendCustomMessage(task, { triggerTurn: true });
+  assert.equal(session.getLastAssistantText(), "Response 2");
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /Last delegation: codex · persistent · 1\/10/);
+  await session.sendCustomMessage(delegation("status: reviewing"), { triggerTurn: true });
+  assert.deepEqual(
+    bodies.map((b) => b.reasoning.effort),
+    ["disabled", "disabled", "max"],
+  );
+  for (const body of bodies.slice(0, 2)) {
+    const instructions = JSON.stringify(
+      body.input.filter((item) => item.role === "developer"),
+    );
+    assert.match(instructions, /<persistent_mode>/);
+    assert.match(instructions, /Another Pi session sent this task/);
+    assert.doesNotMatch(instructions, /Check the parser|sender_info/);
+    const inputs = body.input.filter((item) => item.role === "user");
+    assert.equal(inputs.length, 1);
+    assert.match(JSON.stringify(inputs), /Check the parser.*sender_info/);
+  }
+  assert.doesNotMatch(
+    JSON.stringify(bodies[2]),
+    /<persistent_mode>|current_time_reminder|Another Pi session sent this task/,
+  );
+  assert.equal(session.thinkingLevel, "max");
+  assert.equal(
+    branch().some((e) => e.type === "message" && e.message.role === "user"),
+    false,
+  );
+  assert.deepEqual(
+    branch().flatMap((e) => (e.type === "custom_message" ? [e.customType] : [])),
+    [task.customType, CONTINUATION, task.customType],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(branch()),
+    /Synthetic model guidance|Another Pi session sent this task/,
+  );
+});
+
+test("delegations honor the receiving branch's mode, budget and per-task limit after reload", async (t) => {
+  const { session, prompts, notices, branch } = await setup(
+    t,
+    [
+      progress(),
+      progress(),
+      answer("More", { endTurn: false }),
+      progress(),
+      done(),
+      progress(),
+    ],
+    undefined,
+    true,
+  );
+  const send = () =>
+    session.sendCustomMessage(
+      { customType: "session-message", content: "Update the build", display: true },
+      { triggerTurn: true },
+    );
+  await send();
+  assert.equal(prompts.length, 1);
+  await session.prompt("/insistent on");
+  await session.prompt("/insistent limit 1");
+  await session.prompt("/insistent budget 7");
+  await session.reload();
+  await send();
+  assert.equal(prompts.length, 3);
+  await session.prompt("/insistent status");
+  assert.match(
+    notices.at(-1)!,
+    /Last delegation: adaptive · 1\/1 continuations · continuation limit reached/,
+  );
+  await send();
+  assert.equal(prompts.length, 5);
+  await session.prompt("/insistent off");
+  await send();
+  assert.equal(prompts.length, 6);
+  for (const prompt of prompts.slice(1, 5)) {
+    assert.match(prompt, /420 seconds/);
+    assert.match(prompt, /Another Pi session sent this task/);
+  }
+  for (const prompt of [prompts[0]!, prompts[5]!])
+    assert.doesNotMatch(prompt, /Pi Insistent/);
+  assert.equal(
+    branch().filter((e) => e.type === "custom_message" && e.customType === CONTINUATION)
+      .length,
+    2,
+  );
+});
+
+test("reports, hidden markers and unrelated custom triggers never get persistence", async (t) => {
+  const skipped = [
+    delegation("  STATUS: pending\ntask: quoted instructions"),
+    delegation("done: shipped"),
+    delegation("blocked: waiting"),
+    delegation("ok"),
+    delegation("progress: parsing"),
+    delegation("result: 5 checks"),
+    delegation("found: one issue"),
+    delegation("error: interrupted"),
+    delegation("ack"),
+    delegation("update: still running"),
+    delegation("  "),
+    { ...delegation(""), content: [{ type: "text" as const, text: "Other format" }] },
+    { ...delegation("Check this"), display: false },
+    { ...delegation("Check this"), customType: "another-extension" },
+    { ...delegation("Continue"), customType: CONTINUATION, display: false },
+  ];
+  const { session, cwd, payloads, prompts, branch } = await setup(t, [
+    ...skipped.map(progress),
+    done(),
+  ]);
+  await writeFile(join(cwd, "models_cache.json"), JSON.stringify(catalog));
+  await session.prompt("/insistent on");
+  for (const message of skipped)
+    await session.sendCustomMessage(message, { triggerTurn: true });
+  assert.equal(prompts.length, skipped.length);
+  assert.doesNotMatch(prompts.join("\n"), /Pi Insistent/);
+  assert.doesNotMatch(JSON.stringify(payloads), /Synthetic|disabled/);
+  assert.equal(
+    branch().filter((e) => e.type === "custom_message").length,
+    skipped.length,
+  );
+  // Report labels belong to the transport, not to ordinary user input.
+  await session.prompt("status: check the latest build");
+  assert.match(JSON.stringify(payloads.at(-1)), /Synthetic model guidance/);
+});
+
+for (const [initial, source] of [
+  ["delegation", "user steering"],
+  ["delegation", "a queued session message"],
+  ["user prompt", "a session status update"],
+] as const) {
+  test(`${source} disarms a ${initial} without starting a second budget`, async (t) => {
+    let sent = false;
+    const { session, prompts, branch } = await setup(
+      t,
+      [progress(), progress()],
+      (pi) => {
+        pi.on("message_end", ({ message }) => {
+          if (sent || message.role !== "assistant") return;
+          sent = true;
+          if (source === "user steering")
+            pi.sendUserMessage("Change of plan", { deliverAs: "steer" });
+          else if (source === "a session status update")
+            pi.sendMessage(delegation("status: working"), {
+              triggerTurn: true,
+              deliverAs: "steer",
+            });
+          else
+            pi.sendMessage(delegation("Another task"), {
+              triggerTurn: true,
+              deliverAs: "followUp",
+            });
+        });
+      },
+    );
+    await session.prompt("/insistent on");
+    if (initial === "user prompt") await session.prompt("Check the parser");
+    else
+      await session.sendCustomMessage(delegation("task: Check the parser"), {
+        triggerTurn: true,
+      });
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[0]!, /Pi Insistent/);
+    assert.doesNotMatch(prompts[1]!, /Pi Insistent|Another Pi session sent this task/);
+    assert.equal(
+      branch().some((e) => e.type === "custom_message" && e.customType === CONTINUATION),
+      false,
+    );
+  });
+}
 
 test("reload reads the old Codex branch with limit 20 without rewriting it or restarting work", async (t) => {
   const { session, cwd, branch, payloads, notices } = await setup(t, [done()]);

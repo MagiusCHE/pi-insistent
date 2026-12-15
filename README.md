@@ -46,12 +46,20 @@ Settings changed with the command are saved as a Pi custom entry on the **curren
 
 **Upgrading:** Let any running task finish before using `/reload`. Branches saved with `codex` or `adaptive` restore as `on`, with their saved limit and time budget intact. These names are now status labels, not commands.
 
+## Delegating work between Pi sessions
+
+Run `/insistent on` in the **receiving session**. The sender can leave Insistent off. When `send_to_session` starts a turn in an idle receiver, a visible, nonempty `session-message` string gets the receiver's strategy, budget and continuation limit. Send the assignment normally, for example `Check the parser and report back.` No prefix is required. `/insistent status` shows `Delegation` while active and `Last delegation` afterwards.
+
+The transport has no task/report flag. **Unlabelled messages count as tasks**, so start informational replies with `status:`, `done:` or `blocked:`. Insistent also recognizes `progress:`, `update:`, `result:`, `error:`, `found:`, `ack:` and `ok:` (case-insensitive, also as standalone labels). Pi can still deliver and answer those messages normally, but Insistent adds no guidance or continuations. These labels do not affect direct user prompts.
+
+A delegation stays a custom message, not user approval. Insistent never sends a reply on its own. A user or session message delivered as steering or a follow-up during a run disarms the previous task without starting a new window. Send independent assignments when the receiver is idle.
+
 ## Choosing a limit and a budget
 
 You only need `/insistent on`. The other settings are optional. Type `/insistent limit` or `/insistent budget` without a value to see the current setting and examples without changing it.
 
 - **Limit = how many times.** Each time Insistent restarts an unfinished response, it uses one continuation. The initial request and normal tool calls do not count. A higher number allows more attempts but never forces them. Set `/insistent limit 0` to keep reminders without automatic restarts.
-- **Budget = how long.** The clock starts with each new user prompt, not the first continuation. It is not a token or spending cap. Use `/insistent budget default` for the model's catalog window and refresh rules when available, otherwise 30 minutes. Setting a number selects a fixed window and disables refresh.
+- **Budget = how long.** The clock starts with each new user prompt or delegation, not the first continuation. It is not a token or spending cap. Use `/insistent budget default` for the model's catalog window and refresh rules when available, otherwise 30 minutes. Setting a number selects a fixed window and disables refresh.
 
 For example, `/insistent limit 3` and `/insistent budget 15` allow up to three automatic continuations in the first 15 minutes. If the third continuation starts at minute 14, the response can finish after minute 15. A normal final answer stops immediately, even when both allowances remain.
 
@@ -59,7 +67,7 @@ For example, `/insistent limit 3` and `/insistent budget 15` allow up to three a
 
 ## What the extension does
 
-1. **At a new user prompt**, it opens one time window and one continuation counter. It adds request-local guidance about the actual deliverable, verification and when to stop. Idle custom notifications don't start a job.
+1. **At a new user prompt or eligible delegation**, it opens one time window and one continuation counter. It adds request-local guidance about the actual deliverable, verification and when to stop. Other custom notifications don't start a job.
 2. **During tool use**, portable guidance reacts to `write` or `edit`, a tool failure, eight more tool results, or a successful compaction. On requests using Codex Persistent effort, the model's own instructions and clock replace those reminders. There is no separate evaluator model. Pi retains control of tools, retry policy and compaction.
 3. **Before Pi settles**, only a clean `stop` is eligible. With Persistent effort, the response-level `end_turn: false` is decisive, even when a text item says `final_answer`. Without that flag a final answer ends the task. The portable fallback also recognizes exclusively `commentary` text signatures without an explicit end, and never reopens a final answer. `endTurn: true`, errors, aborts, truncation and tool calls are not restarted. Plain text such as “I will check” is **not** a signal.
 4. **On continuation**, Pi appends a hidden, extension-authored `pi-insistent:continue` message and schedules the next request through `agent_before_settle`. Pi stores this scheduling marker in the session. Insistent removes it from Persistent requests; on the portable path it is user-role context, not a human command or an approval. New user steering, a queued follow-up, a model change or failed compaction disarms the old task. Existing continuation proposals take precedence. Repeating the same update without a successful intervening tool result stops the loop.

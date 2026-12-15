@@ -4,6 +4,7 @@
 
 - `index.ts`: `/insistent on|off|status|limit|budget`, flag `--insistent on|off`. Disattivata di default. Non registrare `/persistent`, provider o scorciatoie globali.
 - `src/`: a ogni prompt, se attiva, seleziona automaticamente Codex solo per provider, API, endpoint e catalogo compatibili; altrimenti usa le istruzioni portabili. Nessun selettore manuale. Ripristina i vecchi valori `codex` e `adaptive` come `on`, mantenendo limite e budget del ramo. Mai salvare catalogo o credenziali nel progetto o nella sessione.
+- Deleghe: `send_to_session` avvia una finestra solo su un ramo destinatario attivo e a riposo (`session-message` visibile con testo; esclusi i resoconti etichettati come `status:`, `done:`, `blocked:`). Nessuna delega equivale a un’approvazione dell’utente. Steering e follow-up non aprono nuovi budget.
 - Persistent: sulle sole richieste compatibili abilitate, allinea l’effort nel payload al protocollo Codex (`persistent` → `disabled`), inclusi gli aggiornamenti di effort nella conversazione. Non alterare la cronologia, il livello selezionato in Pi, gli altri provider, i permessi, gli strumenti o la configurazione di Pi. Verifica separatamente la parità del protocollo e la qualità del risultato.
 - `tests/`: `node --test` con TypeScript nativo, fixture sintetiche e SDK Pi in memoria. Nessuna richiesta a un provider reale.
 - Node >=22.19, solo pnpm. `pnpm install`, `pnpm typecheck`, `pnpm test`, `pnpm format:check` / `pnpm format`. Nessun build separato. `pi -e .` per una prova temporanea.
