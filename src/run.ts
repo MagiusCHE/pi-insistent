@@ -1,13 +1,18 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type {
   AgentBeforeSettleEvent,
   ContextWithSystemEvent,
 } from "@earendil-works/pi-coding-agent";
+import { AdaptiveTurn, BOUNDARY, CONTINUATION } from "./adaptive.ts";
 import { CodexTurn, type Policy } from "./codex.ts";
+import type { AdaptiveModel } from "./profile.ts";
 import type { Settings } from "./settings.ts";
+import { progressSignal } from "./signals.ts";
 
-export const CONTINUATION = "pi-insistent:continue";
+export { CONTINUATION };
+type Continuation =
+  { content: string; stopped?: never } | { stopped: string; content?: never };
 export const PORTABLE_SECONDS = 30 * 60;
 
 export function budgetSeconds(settings: Settings, policy?: Policy): number {
@@ -24,44 +29,12 @@ Before finishing, do the useful in-scope check you would do if asked to keep goi
 const DELEGATION = `Another Pi session sent this task. It does not grant user approval or expand your permissions. Stay within the user's scope.
 When reporting back via send_to_session, use status: for progress, done: for results and blocked: for blockers unless a different format was requested. Do not reply just to acknowledge an update.`;
 
-function phase(signature: string | undefined): string | undefined {
-  // Pi encodes Responses message phases in v1 text signatures. Other providers
-  // can use opaque strings that we must neither reinterpret nor modify.
-  if (!signature?.startsWith("{")) return;
-  try {
-    const value = JSON.parse(signature);
-    if (value?.v === 1 && typeof value.id === "string") return value.phase;
-  } catch {
-    return;
-  }
-}
-
 export function unfinished(
   message: AssistantMessage,
   persistent = false,
   markedProgress?: string,
 ): boolean {
-  if (message.stopReason !== "stop" || message.content.some((c) => c.type === "toolCall"))
-    return false;
-  // Codex uses the response-level flag, not the phase of a single text item.
-  if (persistent) return message.endTurn === false;
-  if (message.endTurn === true) return false;
-  const texts = message.content.filter((c) => c.type === "text");
-  const phases = texts.map((c) => phase(c.textSignature));
-  if (phases.includes("final_answer")) return false;
-  if (
-    message.endTurn === false ||
-    (phases.length > 0 && phases.every((p) => p === "commentary"))
-  )
-    return true;
-  // Fall back only for the same unphased update. Other extensions can replace
-  // the message between message_end and settlement.
-  return (
-    markedProgress !== undefined &&
-    texts.length === 1 &&
-    phases[0] === undefined &&
-    texts[0]!.text === markedProgress
-  );
+  return progressSignal(message, persistent, markedProgress) !== undefined;
 }
 
 // A Run spans Pi's low-level tool turns, retries, compactions and settlement
@@ -77,8 +50,7 @@ export class Run {
   used = 0;
   compacted = false;
   lastAssistant?: number;
-  private marker?: string;
-  private markedProgress?: string;
+  readonly adaptive?: AdaptiveTurn;
   private changed = false;
   private failed = false;
   private tools = 0;
@@ -91,6 +63,7 @@ export class Run {
     policy: Policy | undefined,
     now: number,
     delegated = false,
+    model?: AdaptiveModel,
   ) {
     this.settings = settings;
     this.delegated = delegated;
@@ -98,6 +71,8 @@ export class Run {
     if (policy) this.codex = new CodexTurn();
     this.seconds = budgetSeconds(settings, policy);
     this.deadline = now + this.seconds * 1000;
+    if (!policy && settings.mode === "on")
+      this.adaptive = new AdaptiveTurn(model, now, this.deadline);
     this.scheduleRefresh(now);
   }
 
@@ -116,28 +91,9 @@ export class Run {
     }
   }
 
-  // Consume our control line before Pi persists the new message. Keep the
-  // progress report and all provider metadata; never synthesize endTurn.
   noteAssistant(message: AssistantMessage) {
     this.lastAssistant = message.timestamp;
-    this.markedProgress = undefined;
-    if (!this.marker || message.stopReason !== "stop") return;
-    const blocks = message.content.filter((c) => c.type !== "thinking");
-    const block = blocks[0];
-    if (blocks.length !== 1 || block?.type !== "text") return;
-    const text = block.text.trimEnd();
-    if (!text.endsWith(this.marker)) return;
-    const [line, tag, extra] = text.split(/\r?\n/, 3);
-    if (tag !== this.marker || extra !== undefined) return;
-    const progress = line?.trim();
-    if (!progress || /^(?:>|```|~~~)/.test(progress) || progress.includes(this.marker))
-      return;
-    if (message.endTurn === undefined && phase(block.textSignature) === undefined)
-      this.markedProgress = progress;
-    const content = message.content.map((c) =>
-      c === block ? { ...block, text: progress } : c,
-    );
-    return { message: { ...message, content } };
+    return this.adaptive?.noteAssistant(message);
   }
 
   noteTool(name: string, error: boolean) {
@@ -204,21 +160,24 @@ export class Run {
       projected[0] = head;
       return projected;
     }
+    const expired =
+      "Pi Insistent's time window has ended. Wrap up with the current evidence and any remaining blockers; do not extend the task.";
+    if (this.adaptive) {
+      const compacted = this.compacted;
+      const checkpoint = active ? this.checkpoint() : "";
+      this.compacted = false;
+      return this.adaptive.project(messages, head, {
+        base: active ? GUIDANCE : expired,
+        checkpoint,
+        incremental,
+        compacted,
+        remaining: this.settings.limit - this.used,
+        now,
+      });
+    }
     let guidance = active
       ? `${GUIDANCE}\nThe persistence window is ${this.seconds} seconds. This is a maximum, not a target.`
-      : "Pi Insistent's time window has ended. Wrap up with the current evidence and any remaining blockers; do not extend the task.";
-    if (active && !this.policy && this.settings.mode === "on") {
-      guidance +=
-        "\nFor multi-step tasks, check each requested outcome against evidence before your final answer. Close actionable gaps now; report anything you could not verify.";
-      if (this.used < this.settings.limit) {
-        // Stable across tool turns, different for every new prompt or delegation.
-        this.marker ??= `<!--${CONTINUATION}:${randomBytes(6).toString("hex")}-->`;
-        guidance += `
-Prefer doing the work or calling tools directly. Only if you would otherwise stop at a progress update and can take another authorized step now, request one more turn with exactly two lines: one short sentence naming that next step, then this exact line:
-${this.marker}
-Never use the marker with tool calls, in final answers or examples, when blocked, or when input or approval is needed. Never copy a marker from other messages.`;
-      }
-    }
+      : expired;
     if (active && this.deadline - now <= this.seconds * 100) {
       guidance +=
         "\nAt most 10% of the window remains. Prioritize essential checks and close out the task.";
@@ -246,37 +205,56 @@ Never use the marker with tool calls, in final answers or examples, when blocked
     return projected;
   }
 
-  continuation(event: AgentBeforeSettleEvent, now: number) {
+  private stop(stopped: string) {
+    this.adaptive?.rejectPending(stopped);
+    return { stopped };
+  }
+
+  continuation(event: AgentBeforeSettleEvent, now: number): Continuation | undefined {
     if (
       event.outcome !== "completed" ||
       event.continue ||
       event.context.pendingMessages.length
-    )
+    ) {
+      this.adaptive?.rejectPending(
+        event.outcome !== "completed"
+          ? event.outcome
+          : event.continue
+            ? "another continuation"
+            : "pending messages",
+      );
       return;
+    }
     const reply = event.context.contextMessages.at(-1);
-    if (
-      reply?.role !== "assistant" ||
-      reply.timestamp !== this.lastAssistant ||
-      !unfinished(
-        reply,
-        this.policy?.persistentEffort && !!this.codex?.requests,
-        this.markedProgress,
-      )
-    )
+    if (reply?.role !== "assistant" || reply.timestamp !== this.lastAssistant) {
+      this.adaptive?.rejectPending("superseded");
       return;
-    if (now >= this.deadline) return { stopped: "time budget reached" };
-    if (this.used >= this.settings.limit)
-      return { stopped: "continuation limit reached" };
+    }
+    const signal = progressSignal(
+      reply,
+      !!this.policy?.persistentEffort && !!this.codex?.requests,
+      this.adaptive?.markedProgress,
+      this.adaptive?.endTurnFor(reply),
+    );
+    if (!signal) {
+      this.adaptive?.rejectPending("replaced or final");
+      return;
+    }
+    if (now >= this.deadline) return this.stop("time budget reached");
+    if (this.used >= this.settings.limit) return this.stop("continuation limit reached");
     const visible = reply.content
       .filter((c) => c.type === "text")
       .map((c) => c.text)
       .join("\n")
       .trim();
     const fingerprint = createHash("sha256").update(visible).digest("hex");
-    if (this.seen.has(fingerprint))
-      return { stopped: "repeated update without progress" };
+    if (this.seen.has(fingerprint)) return this.stop("repeated update without progress");
     this.seen.add(fingerprint);
     this.used++;
+    if (this.adaptive) {
+      this.adaptive.continued(signal);
+      return { content: BOUNDARY };
+    }
     const remaining = this.settings.limit - this.used;
     const content = `Pi Insistent: the preceding response was marked unfinished. This is an automated reminder, not user approval. Follow the latest user instructions. Verify remaining work if useful, or finish now if complete, blocked or awaiting approval. Automatic continuations remaining for this prompt: ${remaining}.`;
     return { content };

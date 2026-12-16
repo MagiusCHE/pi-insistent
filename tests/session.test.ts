@@ -7,10 +7,10 @@ import {
   createAssistantMessageEventStream,
   getSystemMessageText,
   type AssistantMessage,
+  type Message,
   type Model,
 } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-codex-responses";
-import { streamSimple as streamCompletions } from "@earendil-works/pi-ai/api/openai-completions";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import {
   createAgentSession,
@@ -26,6 +26,7 @@ import insistent from "../index.ts";
 import { CONTINUATION } from "../src/run.ts";
 import { STATE } from "../src/settings.ts";
 import { answer, catalog, model } from "./fixtures.ts";
+import { chatTransport, responsesTransport } from "./transports.ts";
 
 // Real Pi loader, transcript, queues and settlement scheduler. Only the model
 // transport and auth availability are stubbed. Never discover user resources.
@@ -86,6 +87,7 @@ async function setup(
   });
   t.after(() => session.dispose());
   const prompts: string[] = [];
+  const contexts: Message[][] = [];
   const payloads: unknown[] = [];
   const errors: string[] = [];
   const notices: string[] = [];
@@ -101,6 +103,7 @@ async function setup(
   });
   session.agent.streamFunction = async (target, context, options) => {
     const head = context.messages[0];
+    contexts.push(context.messages);
     prompts.push(head?.role === "system" ? getSystemMessageText(head) : "");
     const payload = {
       model: target.id,
@@ -132,6 +135,7 @@ async function setup(
   return {
     session,
     prompts,
+    contexts,
     payloads,
     notices,
     cwd,
@@ -305,6 +309,80 @@ test("Pi's Codex serializer sends Persistent across a pinned effort, then restor
     JSON.stringify([bodies[0], bodies[3], branch()]),
     /Synthetic model guidance|current_time_reminder|"effort":"disabled"/,
   );
+});
+
+// Contract for the current Pi adapter/catalog pairing, not a model allowlist or
+// a snapshot of upstream instructions. Future catalog text and budgets can vary.
+test("provider probe: adaptive → Astra Persistent → adaptive isolates the catalog from both tasks", async (t) => {
+  const { session, cwd, notices, prompts, branch } = await setup(t, [
+    progress(),
+    done(),
+    done(),
+  ]);
+  const portable = getBuiltinModel("anthropic", "claude-sonnet-4-6");
+  const astra = getBuiltinModel("openai-codex", "gpt-6.3-astra");
+  const entry = { ...catalog.models[0], slug: astra.id };
+  await writeFile(join(cwd, "models_cache.json"), JSON.stringify({ models: [entry] }));
+  const tools = session.getActiveToolNames();
+  const transport = session.agent.streamFunction;
+  await session.setModel(portable);
+  await session.prompt("/insistent on");
+  await session.prompt("First task");
+  assert.match(prompts[0]!, /<!--pi-insistent:continue:/);
+  await session.setModel(astra);
+  await session.setThinkingLevel("max");
+  const bodies = captureCodex(session, 1);
+  await session.prompt("Second task");
+  assert.equal(bodies.length, 2); // end_turn: false wins over final_answer here.
+  for (const body of bodies) {
+    assert.equal(body.reasoning.effort, "disabled");
+    const wire = JSON.stringify(body);
+    assert.match(wire, /Synthetic model guidance/);
+    assert.match(wire, /current_time_reminder/);
+    assert.doesNotMatch(
+      wire,
+      /Pi Insistent|pi-insistent:|insistent_continue|pi_insistent/,
+    );
+  }
+  assert.equal(session.thinkingLevel, "max");
+  assert.deepEqual(session.getActiveToolNames(), tools);
+  await session.prompt("/insistent status");
+  assert.match(
+    notices.at(-1)!,
+    /Last prompt: codex · persistent · 1\/10 continuations · 2 requests prepared/,
+  );
+  assert.doesNotMatch(notices.at(-1)!, /marker|checkpoint/i);
+  session.agent.streamFunction = transport;
+  await session.setModel(portable);
+  await session.prompt("Third task");
+  assert.match(prompts.at(-1)!, /<!--pi-insistent:continue:/);
+  assert.doesNotMatch(
+    JSON.stringify(branch()),
+    /Synthetic model guidance|current_time_reminder|<!--pi-insistent:/,
+  );
+});
+
+test("provider probe: catalog guidance without Persistent keeps its own protocol and Pi effort", async (t) => {
+  const { session, cwd, notices } = await setup(t, []);
+  const entry = { ...catalog.models[0], supported_reasoning_levels: [{ effort: "max" }] };
+  await writeFile(join(cwd, "models_cache.json"), JSON.stringify({ models: [entry] }));
+  await session.prompt("/insistent on");
+  await session.setThinkingLevel("max");
+  const bodies = captureCodex(session, 1);
+  await session.prompt("Check the task");
+  assert.equal(bodies.length, 1); // final_answer wins outside Persistent.
+  assert.equal(bodies[0]!.reasoning.effort, "max");
+  assert.match(JSON.stringify(bodies), /Synthetic model guidance/);
+  assert.doesNotMatch(
+    JSON.stringify(bodies),
+    /<!--pi-insistent:|insistent_continue|current_time_reminder/,
+  );
+  await session.prompt("/insistent status");
+  assert.match(
+    notices.at(-1)!,
+    /codex · guidance only · 0\/10 continuations · 1 request prepared/,
+  );
+  assert.doesNotMatch(notices.at(-1)!, /marker|checkpoint/i);
 });
 
 test("an idle send_to_session task gets Persistent on the wire without a human prompt", async (t) => {
@@ -605,55 +683,13 @@ test("a continuation limit spans agent restarts but resets for a fresh prompt", 
   assert.equal(prompts.length, 4);
 });
 
-test("openai-completions: an explicit progress report continues once without endTurn or phases", async (t) => {
+test("provider probe: openai-completions continues a marked update but not identical plain text", async (t) => {
   const { session, branch, notices } = await setup(t, []);
-  const local: Model<"openai-completions"> = {
-    provider: "local-fixture",
-    api: "openai-completions",
-    baseUrl: "https://fixture.invalid/v1",
-    id: "local",
-    name: "Local",
-    input: ["text"],
-    reasoning: false,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128000,
-    maxTokens: 4000,
-  };
-  await session.setModel(local);
   const progress = "I will verify the alignment in the render.";
-  const requests: {
-    role: string;
-    content: string | { type: "text"; text: string }[];
-  }[][] = [];
-  // Use Pi's real chat-completions serializer and SSE decoder. Only the first
-  // response follows the protocol, using the marker from the wire, not Run.
-  session.agent.streamFunction = (_, context, options) =>
-    streamCompletions(local, context, {
-      ...options,
-      apiKey: "fixture",
-      maxRetries: 0,
-      fetch: async (_url, init) => {
-        const { messages } = JSON.parse(init!.body as string);
-        requests.push(messages);
-        const tag = messages[0].content.match(
-          /<!--pi-insistent:continue:[a-f0-9]+-->/,
-        )?.[0];
-        const content =
-          [`${progress}\n${tag}`, "Verified.", progress][requests.length - 1] ??
-          "Unexpected extra request";
-        const chunk = {
-          id: `chatcmpl_${requests.length}`,
-          object: "chat.completion.chunk",
-          model: local.id,
-          choices: [
-            { index: 0, delta: { role: "assistant", content }, finish_reason: "stop" },
-          ],
-        };
-        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
-          headers: { "content-type": "text/event-stream" },
-        });
-      },
-    });
+  const requests = await chatTransport(session, (n, tag) => ({
+    content:
+      [`${progress}\n${tag}`, "Verified.", progress][n - 1] ?? "Unexpected extra request",
+  }));
 
   await session.prompt("/insistent on");
   await session.prompt("Check the SVG");
@@ -691,12 +727,193 @@ test("openai-completions: an explicit progress report continues once without end
   await session.prompt("Check another SVG");
   assert.equal(requests.length, 3);
   assert.equal(JSON.stringify(requests[2]).includes(original), false);
+  assert.doesNotMatch(
+    JSON.stringify(requests[2]),
+    /automatic continuations remaining|automated continuation|not user approval/i,
+  );
+  assert.deepEqual(
+    requests[2]!.map((m) => m.role),
+    ["system", "user", "assistant", "user", "assistant", "user"],
+  );
   assert.equal(session.getLastAssistantText(), progress);
   await session.prompt("/insistent status");
   assert.match(notices.at(-1)!, /Last prompt: adaptive · 0\/10 continuations · settled/);
 });
 
-test("portable provider: a real Pi write triggers a verification reminder without an extra final answer", async (t) => {
+test("provider probe: Strata tool + suffix is cleaned, the subsequent text-only request continues once", async (t) => {
+  const { session, branch, notices, cwd } = await setup(t, [], undefined, true);
+  const requests = await chatTransport(
+    session,
+    (n, tag) => {
+      if (n === 1) return { content: `Write the probe.\n${tag}</think>`, write: true };
+      if (n === 2) return { content: `Check the result.\n${tag}\n</think>` };
+      return { content: "Done." };
+    },
+    { provider: "strata-engine", id: "strata" },
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("/insistent limit 1");
+  await session.sendCustomMessage(delegation("Check the task"), { triggerTurn: true });
+  assert.equal(requests.length, 3);
+  assert.equal(await readFile(join(cwd, "probe.txt"), "utf8"), "ok");
+  assert.match(JSON.stringify(requests[0]![0]), /Choose one: a tool call/);
+  assert.deepEqual(requests[1]!.slice(0, requests[0]!.length), requests[0]);
+  assert.match(JSON.stringify(requests[1]!.at(-1)), /Files changed/);
+  assert.doesNotMatch(JSON.stringify(requests[2]), /<!--pi-insistent:|<\/think>/);
+  assert.equal(requests[2]!.filter((m) => m.role === "tool").length, 1);
+  assert.doesNotMatch(
+    JSON.stringify(branch()),
+    /<!--pi-insistent:|<\/think>|Files changed|Choose one: a tool call/,
+  );
+  assert.deepEqual(
+    branch().flatMap((e) => (e.type === "custom_message" ? [e.customType] : [])),
+    ["session-message", CONTINUATION],
+  );
+  await session.prompt("/insistent status");
+  const status = notices.at(-1)!;
+  assert.match(status, /Last delegation: adaptive · 1\/1 continuations · settled/);
+  assert.match(status, /Adaptive profile: Strata chat/);
+  assert.match(status, /Requests prepared: 3 · guidance: 3 · checkpoints: 1/);
+  assert.match(
+    status,
+    /2 offered · 2 detected · 1 accepted · 1 rejected \(tool call: 1\) · 50% accepted/,
+  );
+  assert.doesNotMatch(status, /probe.txt|Check the result|<!--pi-insistent:/);
+  await session.reload();
+  await session.prompt("/insistent status");
+  assert.doesNotMatch(notices.at(-1)!, /Markers:|Last delegation/);
+});
+
+test("provider probe: flat Chat Completions replays the prefix across a continuation and tool batch, not after off", async (t) => {
+  const { session, branch, notices } = await setup(t, [], undefined, true);
+  const requests = await chatTransport(session, (n, tag) => {
+    if (n === 1) return { content: `Check the file.\n${tag}` };
+    if (n === 2) return { content: "Writing.", write: true };
+    if (n === 3) return { content: `Verify the result.\n${tag}` };
+    return { content: "Complete." };
+  });
+  await session.prompt("/insistent on");
+  await session.prompt("Verify");
+  assert.equal(requests.length, 4);
+  for (let i = 1; i < requests.length; i++) {
+    const prior = requests[i - 1]!;
+    assert.deepEqual(requests[i]!.slice(0, prior.length), prior);
+  }
+  assert.equal(
+    requests[3]!.filter((m) => JSON.stringify(m).includes("Files changed")).length,
+    1,
+  );
+  await session.prompt("/insistent status");
+  assert.match(
+    notices.at(-1)!,
+    /4 offered · 2 detected · 2 accepted · 0 rejected · 100% accepted/,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(branch()),
+    /not user approval|Files changed|Time: |<!--pi-insistent:|deadline|Markers:/,
+  );
+  await session.prompt("/insistent off");
+  await session.prompt("New task");
+  assert.equal(requests.length, 5);
+  assert.doesNotMatch(
+    JSON.stringify(requests.at(-1)),
+    /Pi Insistent|Files changed|automated continuation|not user approval|<!--pi-insistent:/,
+  );
+});
+
+test("provider probe: a request for approval, malformed marker and repeated progress all stop", async (t) => {
+  const { session, branch, notices } = await setup(t, []);
+  const requests = await chatTransport(session, (n, tag) => ({
+    content:
+      [
+        "I need approval before continuing.",
+        `Example:\n${tag}\nExtra text.`,
+        `Check output.\n${tag}`,
+        `Check output.\n${tag}`,
+      ][n - 1] ?? "Unexpected",
+  }));
+  await session.prompt("/insistent on");
+  await session.prompt("First task");
+  assert.equal(requests.length, 1);
+  await session.prompt("Second task");
+  assert.equal(requests.length, 2);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /1 detected · 0 accepted · 1 rejected \(format: 1\)/);
+  assert.match(
+    session.getLastAssistantText()!,
+    /Example:\n<!--pi-insistent:.*\nExtra text/,
+  );
+  await session.prompt("Third task");
+  await session.prompt("/insistent status");
+  assert.equal(requests.length, 4);
+  assert.match(notices.at(-1)!, /1\/10 continuations · repeated update without progress/);
+  assert.match(
+    notices.at(-1)!,
+    /1 accepted · 1 rejected \(repeated update without progress: 1\)/,
+  );
+  assert.equal(
+    branch().filter((e) => e.type === "custom_message" && e.customType === CONTINUATION)
+      .length,
+    1,
+  );
+});
+
+test("provider probe: Responses combines matched end_turn and commentary, honors final signals", async (t) => {
+  const { session, branch, notices } = await setup(t, []);
+  const requests = await responsesTransport(session, [
+    { end_turn: false },
+    { phase: "commentary" },
+    { phase: "commentary", end_turn: true },
+    { phase: "final_answer", end_turn: false },
+    {},
+  ]);
+  await session.prompt("/insistent on");
+  await session.prompt("Check");
+  assert.equal(requests.length, 3);
+  assert.equal(session.getLastAssistantText(), "Report 3");
+  assert.doesNotMatch(
+    JSON.stringify(requests),
+    /persistent_mode|current_time_reminder|"effort":"disabled"/,
+  );
+  assert.doesNotMatch(JSON.stringify(branch()), /endTurn|end_turn|<!--pi-insistent:/);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /endTurn 1 · commentary 1 · marker 0/);
+  await session.prompt("Check again");
+  assert.equal(requests.length, 4);
+  await session.prompt("Done");
+  assert.equal(requests.length, 5);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /endTurn 0 · commentary 0 · marker 0/);
+});
+
+test("provider probe: Responses honors limit zero, and status is read-only mid-request", async (t) => {
+  const { session, notices, branch } = await setup(t, []);
+  const requests = await responsesTransport(session, [{ end_turn: false }]);
+  await session.prompt("/insistent on");
+  await session.prompt("/insistent limit 0");
+  const transport = session.agent.streamFunction;
+  session.agent.streamFunction = async (...args) => {
+    const before = branch().length;
+    await session.prompt("/insistent status");
+    assert.equal(branch().length, before);
+    assert.match(notices.at(-1)!, /Adaptive profile: Responses/);
+    assert.match(notices.at(-1)!, /Requests prepared: 1 · guidance: 1/);
+    assert.match(notices.at(-1)!, /0 offered · 0 detected/);
+    assert.doesNotMatch(notices.at(-1)!, /private task/);
+    return transport(...args);
+  };
+  await session.prompt("private task");
+  assert.equal(requests.length, 1);
+  assert.doesNotMatch(JSON.stringify(requests), /<!--pi-insistent:continue:/);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /0\/0 continuations · continuation limit reached/);
+  assert.equal(
+    branch().some((e) => e.type === "custom_message" && e.customType === CONTINUATION),
+    false,
+  );
+});
+
+test("provider probe: a real Pi write triggers a verification reminder without an extra final answer", async (t) => {
   const write = answer("", {
     stopReason: "toolUse",
     content: [
@@ -708,7 +925,7 @@ test("portable provider: a real Pi write triggers a verification reminder withou
       },
     ],
   });
-  const { session, prompts, payloads, branch, cwd } = await setup(
+  const { session, prompts, contexts, payloads, branch, cwd } = await setup(
     t,
     [write, answer("Written")],
     undefined,
@@ -718,8 +935,10 @@ test("portable provider: a real Pi write triggers a verification reminder withou
   await session.prompt("Write a sample file");
   assert.equal(await readFile(join(cwd, "out.txt"), "utf8"), "sample");
   assert.equal(prompts.length, 2);
-  assert.match(prompts[1]!, /Files changed/);
-  assert.doesNotMatch(JSON.stringify(branch()), /Files changed/);
+  assert.equal(prompts[1], prompts[0]);
+  assert.equal(contexts[1]!.at(-2)!.role, "toolResult");
+  assert.match(JSON.stringify(contexts[1]!.at(-1)), /not user approval.*Files changed/);
+  assert.doesNotMatch(JSON.stringify(branch()), /Files changed|pi-insistent:checkpoint/);
   assert.doesNotMatch(JSON.stringify(payloads), /Synthetic/);
 });
 

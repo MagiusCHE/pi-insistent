@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+- Tailor adaptive verification guidance for Responses, Chat Completions, Strata chat and other Pi adapters. Honor a matching `response.completed` event's `end_turn` on `openai-responses` without rewriting Pi history or changing reasoning effort.
+- Clean valid adaptive markers even alongside tool calls or incomplete replies, without restarting those turns. Tolerate a single trailing `</think>` on Chat Completions. Keep the existing continuation limit, deadline and repetition guard.
+- Show a UTC deadline and replay adaptive checkpoints at tool boundaries. Keep live reminder text out of new adaptive scheduling entries and suppress stale reminders on later adaptive tasks.
+- Show per-task adaptive diagnostics in `/insistent status`, including rejection reasons and continuations by signal. No prompt or reply text is logged.
+- Add offline provider probes with `pnpm test:probes`, including separate regressions for Codex Persistent and catalog guidance only. Neither Codex strategy uses the new adaptive profiles or marker handling.
+
 ## [0.1.2] - 2026-12-16
 
 - Let adaptive models without native turn signals (including `openai-completions`) request another turn with a task-specific progress marker. Remove the marker before saving the reply and apply the existing limits, deadline and repetition guard. Neither Codex strategy uses the marker.

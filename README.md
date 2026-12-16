@@ -70,17 +70,37 @@ For example, `/insistent limit 3` and `/insistent budget 15` allow up to three a
 1. **At a new user prompt or eligible delegation**, it opens one time window and one continuation counter. It adds request-local guidance about the actual deliverable, verification and when to stop. Other custom notifications don't start a job.
 2. **During tool use**, portable guidance reacts to `write` or `edit`, a tool failure, eight more tool results, or a successful compaction. On requests using Codex Persistent effort, the model's own instructions and clock replace those reminders. There is no separate evaluator model. Pi retains control of tools, retry policy and compaction.
 3. **Before Pi settles**, only a clean `stop` is eligible. With Persistent effort, the response-level `end_turn: false` is decisive, even when a text item says `final_answer`. Without Persistent effort, Insistent recognizes `end_turn: false` or exclusively `commentary` text signatures unless the reply is explicitly final. Adaptive runs can also use the progress marker below. `endTurn: true`, errors, aborts, truncation and tool calls are not restarted. Plain text such as “I will check” is **not** a signal.
-4. **On continuation**, Pi appends a hidden, extension-authored `pi-insistent:continue` message and schedules the next request through `agent_before_settle`. Pi stores this scheduling marker in the session. Insistent removes it from Persistent requests; on the portable path it is user-role context, not a human command or an approval. New user steering, a queued follow-up, a model change or failed compaction disarms the old task. Existing continuation proposals take precedence. Repeating the same update without a successful intervening tool result stops the loop.
+4. **On continuation**, Pi appends a hidden, extension-authored `pi-insistent:continue` message and schedules the next request through `agent_before_settle`. Pi stores this scheduling entry in the session. Insistent removes it from Persistent requests. Adaptive stores only a neutral separator and adds the actual reminder to the outgoing context. Pi renders custom messages in the user role; they are not human commands or approvals. New user steering, a queued follow-up, a model change or failed compaction disarms the old task. Existing continuation proposals take precedence. Repeating the same update without a successful intervening tool result stops the loop.
 
 Extra requests may consume time, tokens and quota. The limits govern **only continuations requested by Pi Insistent**. They never kill an in-flight call or stop Pi's ordinary tool loop. No timers run in the background. The extension cannot guarantee correctness or enforce permissions; keep your normal safeguards enabled.
 
 ## Adaptive continuations
 
-Some Pi adapters, including `openai-completions`, do not supply `endTurn` or message phases. With `/insistent on`, the **adaptive** strategy gives the model a way to ask for another turn without changing provider or installing a tool. Neither Codex strategy (Persistent or guidance only) uses this protocol.
+**Adaptive runs only when neither Codex strategy was selected.** The profile adjusts the wording, not the model, tools, permissions or reasoning effort. It asks the agent to check each requested outcome against evidence, address gaps within scope and report anything it could not verify.
 
-For multi-step work the model is asked to check each requirement against the evidence before finishing. If it would otherwise stop at a progress update and can take another authorized step immediately, it can reply with exactly two lines in one text block: a short description of the next step and an exact marker issued for this task. Insistent removes the control line before Pi saves the message. Only the progress text counts for repetition detection. A marker alone, a marker from a previous task or an example in a code block does not qualify.
+- **Responses:** Prefer native progress signals. On `openai-responses`, Insistent also reads a boolean `end_turn` from a completed streaming response when its ID, provider and model match Pi's reply. It does not add fields to the saved message. A final flag or `final_answer` phase vetoes an adaptive continuation.
+- **Chat Completions:** Pi's `openai-completions` adapter usually has neither signal. The shorter guidance explains how to ask for another turn. For `strata-engine/strata` on this API it explicitly separates tool calls, text-only progress and final answers.
+- **Portable:** Other adapters use general verification guidance. All adaptive profiles can use the fallback below if no native signal is present.
 
-The model is instructed not to signal when complete, blocked or waiting for input or approval. **The model must follow the instructions and emit the marker.** This is not a native provider flag or an independent review. An unmarked `stop` without native evidence ends the task, even if work remains. `0/10` means no extra requests were scheduled by Insistent, not that the guidance was absent. Use `/insistent limit 0` to keep guidance without offering the marker.
+### Text fallback
+
+If the model would otherwise stop at a progress update and can take another authorized step now, it can send **two lines in one text block**: a short description of the next step, then the exact random marker issued for this task. Insistent removes a valid control line before Pi saves the reply. Chat Completions also tolerates a single trailing `</think>` on the marker line or the next line. A marker alone, a stale marker, a quoted example or an ambiguous multi-block reply is left alone. While streaming, the raw text may still be visible.
+
+Cleanup and continuation are separate. A valid marker alongside a tool call is removed, but Pi handles the tool normally and Insistent spends no continuation. Tool arguments and thinking blocks are never rewritten. If the reply is eligible, only the progress text counts for repetition detection. Use `/insistent limit 0` to keep guidance without offering a marker.
+
+The model is instructed not to signal when complete, blocked or awaiting input or approval. **An unmarked `stop` without native evidence ends the task**, even if work remains. The extension does not guess intent from prose or run an independent review.
+
+### Time and context
+
+The adaptive window has a fixed UTC deadline. It does not renew. Checkpoints and continuations carry a clock reading. Adapters supporting mid-conversation system messages can also get a clock update at a tool boundary after a minute. A warning appears in the final 10% of the window. None of these readings starts a request.
+
+Checkpoints follow the last tool result of a batch. On adapters that flatten system messages they are labelled, request-only custom messages. Insistent replays notes at their original positions within the task so ordinary tool turns can reuse the same request prefix. Compaction clears the notes. Exhausting the limit removes the marker instructions, and expiry replaces the guidance. A new adaptive task drops old reminders, keeping a neutral separator between adjacent assistant messages when needed. This preserves message order, not a guarantee of provider cache hits.
+
+### Reading `/insistent status`
+
+For an active or completed adaptive task, status shows the profile, elapsed time, deadline, requests prepared, guidance, new checkpoints and continuations by signal. `0/10` means no extra requests were scheduled, not that guidance was absent.
+
+`offered` counts requests containing the marker instructions. `detected` counts replies containing this task's marker in visible text. The acceptance percentage is `accepted / (accepted + rejected)` when there are decisions. For example, one marker alongside a tool and one accepted text-only update give 50%. This measures marker handling, not model quality. Rejections include a reason. These diagnostics stay in memory, contain no prompt or response text and reset on reload or branch change.
 
 ## Automatic Codex detection
 
@@ -106,10 +126,13 @@ No catalog is shipped or downloaded. The extension reads no Codex credentials an
 pnpm install
 pnpm typecheck
 pnpm test
+pnpm test:probes
 pnpm format:check
 ```
 
-The tests use Node's test runner, in-memory Pi sessions and temporary directories under `.pi/`. The Codex and Chat Completions integration tests exercise Pi's real request serializers and response decoders with synthetic data and an in-memory SSE transport. No provider account or network is required. Pi loads TypeScript directly from `index.ts`.
+Pi loads TypeScript directly from `index.ts`. The tests use Node's test runner, in-memory Pi sessions and temporary directories under `.pi/`. `pnpm test:probes` runs the provider scenarios from the full suite, including Pi's Codex, Responses and Chat Completions serializers and decoders with synthetic SSE data. No provider account or network is required. The Strata scenario simulates its output; it does not connect to a Strata server.
+
+**Protocol vs. quality:** To evaluate a real model separately, compare fresh sessions with identical model, effort, tools, initial files and unmodified task prompt. Try Insistent off, on with `limit 0`, and on with the default limit. Record the deliverable's acceptance checks, failures, time and usage separately from the signal counts. A prompted two-step demonstration can test transport, but it does not show whether the model recognizes incomplete work on its own.
 
 Add English notes to `CHANGELOG.md` under `[Unreleased]`. `pnpm release -- --version X.Y.Z` updates the version, moves the notes, runs typechecking and tests, then creates a hashed npm tarball and `dist/release-manifest.json`. **Preparation never publishes.**
 

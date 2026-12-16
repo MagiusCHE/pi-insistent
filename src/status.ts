@@ -1,3 +1,4 @@
+import type { AdaptiveTurn } from "./adaptive.ts";
 import type { Policy } from "./codex.ts";
 import { budgetSeconds, PORTABLE_SECONDS } from "./run.ts";
 import { DEFAULTS, type Settings } from "./settings.ts";
@@ -9,6 +10,23 @@ function duration(seconds: number): string {
 }
 
 const fallback = duration(PORTABLE_SECONDS);
+
+export function adaptiveStatus(turn: AdaptiveTurn, now: number): string {
+  const s = turn.stats;
+  const elapsed =
+    now - turn.started < 1000
+      ? "<1 s"
+      : duration(Math.floor((now - turn.started) / 1000));
+  const decided = s.accepted + s.rejected;
+  const rate = decided ? ` · ${Math.round((100 * s.accepted) / decided)}% accepted` : "";
+  const reasons = Array.from(turn.rejections, ([why, n]) => `${why}: ${n}`).join(", ");
+  return [
+    `Adaptive profile: ${turn.profile} · elapsed ${elapsed} · deadline ${new Date(turn.deadline).toISOString()}`,
+    `Requests prepared: ${s.requests} · guidance: ${s.guidance} · checkpoints: ${s.checkpoints}`,
+    `Markers: ${s.offered} offered · ${s.detected} detected · ${s.accepted} accepted · ${s.rejected} rejected${reasons ? ` (${reasons})` : ""}${rate}`,
+    `Continuations by signal: endTurn ${s.endTurn} · commentary ${s.commentary} · marker ${s.accepted}`,
+  ].join("\n");
+}
 
 export function budgetLabel(settings: Settings, policy?: Policy): string {
   if (settings.minutes !== undefined) return `${settings.minutes} min (fixed)`;

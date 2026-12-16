@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { parsePolicy } from "../src/codex.ts";
+import { profileFor } from "../src/profile.ts";
 import { Run } from "../src/run.ts";
+import { adaptiveStatus } from "../src/status.ts";
 import { answer, boundary, catalog, model } from "./fixtures.ts";
 
 const on = { mode: "on", limit: 3 } as const;
@@ -48,7 +50,7 @@ test("only adaptive runs with continuations available issue a task-specific mark
   }
 });
 
-test("prose, bare markers, examples, mixed blocks and non-stop replies are inert", () => {
+test("prose, bare markers, examples and mixed text are not rewritten or restarted", () => {
   const run = new Run(on, undefined, 0);
   const tag = marker(run);
   const text = `Check output\n${tag}`;
@@ -62,20 +64,80 @@ test("prose, bare markers, examples, mixed blocks and non-stop replies are inert
     answer(`Here is an example:\n${text}`),
     answer(`${text}\nAll done.`),
     answer(`${tag}\n${tag}`),
-    answer(text, { stopReason: "length" }),
-    answer(text, { stopReason: "aborted" }),
-    answer(text, { stopReason: "error" }),
+    answer(`    Check output\n${tag}`),
+    answer(`<think>Check output\n${tag}`),
     answer("", { content: [{ type: "thinking", thinking: text }] }),
     answer("", { content: [block, { type: "text", text: "More" }] }),
     answer("", { content: [{ type: "text", text: "Before" }, block] }),
-    answer("", {
-      content: [block, { type: "toolCall", name: "read", id: "1", arguments: {} }],
-    }),
   ]) {
     assert.equal(run.noteAssistant(reply), undefined);
     assert.equal(run.continuation(boundary(reply), 1), undefined);
   }
   assert.equal(run.used, 0);
+});
+
+test("only Chat Completions tolerates a single trailing think artifact on an otherwise exact record", () => {
+  const run = new Run(on, undefined, 0);
+  const tag = marker(run);
+  const chat = { api: "openai-completions" } as const;
+  for (const [i, suffix] of ["</think>", "  </think>", "\r\n </think>\n"].entries()) {
+    const text = `Check ${i}\r\n ${tag}${suffix}`;
+    assert.equal(run.noteAssistant(answer(text, { api: "openai-responses" })), undefined);
+    const reply = answer(text, chat);
+    const cleared = run.noteAssistant(reply)!.message;
+    assert.deepEqual(cleared.content, [{ type: "text", text: `Check ${i}` }]);
+    assert.ok(run.continuation(boundary(cleared), i)?.content);
+  }
+  for (const content of [
+    `Check\n${tag}</think></think>`,
+    `Check\n${tag}\n</think>\nFinal`,
+    `Check\n${tag}\n\n</think>`,
+    `Check\n${tag}\n</reasoning>`,
+    `Check\n${tag} comment`,
+    `Check\n    ${tag}`,
+    `Check\n\`${tag}\``,
+    `Check\n${tag}\n${tag}`,
+    `> Check\n${tag}</think>`,
+    `<think>Check\n${tag}</think>`,
+  ]) {
+    const reply = answer(content, chat);
+    assert.equal(run.noteAssistant(reply), undefined);
+    assert.equal(run.continuation(boundary(reply), 5), undefined);
+  }
+  assert.equal(run.adaptive!.stats.accepted, 3);
+});
+
+test("cleaning a valid control record never restarts tools or incomplete responses", () => {
+  const run = new Run(on, undefined, 0);
+  const tag = marker(run);
+  const call = {
+    type: "toolCall" as const,
+    name: "read",
+    id: "1",
+    arguments: { path: tag },
+  };
+  const progress = { type: "text" as const, text: "Check output" };
+  const text = `Check output\n${tag}`;
+  const reasons = [
+    "length",
+    "aborted",
+    "error",
+    "pending",
+    "deferred",
+    "toolUse",
+    "stop",
+  ] as const;
+  for (const stopReason of reasons) {
+    const tools = stopReason === "stop" || stopReason === "toolUse" ? [call] : [];
+    const reply = answer("", { stopReason, content: [{ ...progress, text }, ...tools] });
+    const cleaned = run.noteAssistant(reply)!.message;
+    assert.deepEqual(cleaned, { ...reply, content: [progress, ...tools] });
+    assert.deepEqual(reply.content[0], { ...progress, text });
+    assert.equal(run.continuation(boundary(cleaned), 1), undefined);
+  }
+  assert.equal(run.used, 0);
+  assert.equal(run.adaptive!.stats.rejected, reasons.length);
+  assert.equal(run.adaptive!.stats.accepted, 0);
 });
 
 test("an adaptive delegation keeps provider blocks and stops repeated marked updates", () => {
@@ -121,6 +183,104 @@ test("a marker cannot override a final signal, a replacement, a queue or another
   assert.equal(run.used, 0);
 });
 
+test("adaptive profiles customize wording only after routing; a matching name alone cannot select one", () => {
+  const strata = { provider: "strata-engine", api: "openai-completions", id: "strata" };
+  assert.equal(profileFor(strata), "Strata chat");
+  assert.equal(profileFor({ ...strata, provider: "other" }), "Chat Completions");
+  assert.equal(profileFor({ ...strata, id: "strata-other" }), "Chat Completions");
+  assert.equal(profileFor({ ...strata, api: "openai-responses" }), "Responses");
+  assert.equal(profileFor({ ...strata, api: "custom" }), "portable");
+  const named = new Run(on, undefined, 0, false, { ...strata, id: "gpt-6.3-astra" });
+  assert.equal(named.codex, undefined);
+  assert.match(guidance(named), /check each requested outcome/);
+  assert.doesNotMatch(guidance(named), /persistent_mode|disabled|Choose one/);
+  const disabled = new Run({ ...on, limit: 0 }, undefined, 0, false, strata);
+  assert.doesNotMatch(guidance(disabled), /control lines|marker|pi-insistent:continue/);
+  assert.equal(disabled.adaptive!.stats.offered, 0);
+});
+
+test("Responses evidence requires a completed envelope for this API, provider, model, ID and request", () => {
+  const target = { provider: "sample", api: "openai-responses", id: "local" };
+  const run = new Run(on, undefined, 0, false, target);
+  const reply = answer("Private", {
+    provider: target.provider,
+    model: target.id,
+    api: target.api,
+    responseId: "resp_1",
+  });
+  const response = { id: reply.responseId, status: "completed", end_turn: false };
+  const envelope = { type: "response.completed", response };
+  const event = {
+    type: "provider_stream_event",
+    model: reply.model,
+    provider: reply.provider,
+    api: reply.api,
+    data: envelope,
+  } as const;
+  for (const invalid of [
+    { ...event, api: "openai-codex-responses" },
+    { ...event, model: "other" },
+    { ...event, provider: "other" },
+    { ...event, data: null },
+    { ...event, data: { ...envelope, type: "response.incomplete" } },
+    ...[
+      { status: "incomplete" },
+      { id: "wrong" },
+      { id: undefined },
+      { id: "  " },
+      { end_turn: "false" },
+      { end_turn: 0 },
+    ].map((fields) => ({
+      ...event,
+      data: { ...envelope, response: { ...response, ...fields } },
+    })),
+  ]) {
+    guidance(run);
+    run.adaptive!.noteStream(invalid);
+    assert.equal(run.continuation(finish(run, reply), 1), undefined);
+  }
+  run.adaptive!.noteStream(event);
+  guidance(run);
+  assert.equal(run.continuation(finish(run, reply), 1), undefined);
+  run.adaptive!.noteStream(event);
+  assert.equal(run.continuation(finish(run, { ...reply, endTurn: true }), 1), undefined);
+  assert.ok(run.continuation(finish(run, reply), 1)?.content);
+  assert.equal(run.adaptive!.stats.endTurn, 1);
+  assert.equal(reply.endTurn, undefined);
+});
+
+test("a native signal takes credit over a marker, but a matched final signal still vetoes it", () => {
+  const run = new Run(on, undefined, 0);
+  const tag = marker(run);
+  const update = answer(`Private progress\n${tag}`, {
+    api: "openai-responses",
+    responseId: "resp_1",
+  });
+  const event = {
+    type: "provider_stream_event",
+    model: update.model,
+    provider: update.provider,
+    api: update.api,
+    data: {
+      type: "response.completed",
+      response: { status: "completed", id: update.responseId, end_turn: true },
+    },
+  } as const;
+  run.adaptive!.noteStream(event);
+  const cleaned = run.noteAssistant(update)!.message;
+  assert.equal(run.continuation(boundary(cleaned), 1), undefined);
+  assert.equal(
+    run.continuation(finish(run, { ...update, endTurn: false }), 2),
+    undefined,
+  );
+  guidance(run);
+  assert.ok(run.continuation(finish(run, { ...update, endTurn: false }), 3)?.content);
+  const status = adaptiveStatus(run.adaptive!, 3000);
+  assert.match(status, /3 detected · 0 accepted · 3 rejected \(provider signal: 3\)/);
+  assert.match(status, /endTurn 1 · commentary 0 · marker 0/);
+  assert.doesNotMatch(status, /Private progress|resp_1|pi-insistent:/);
+});
+
 test("portable requests share the native progress fingerprint, budget and limit", () => {
   const run = new Run({ ...on, limit: 2 }, undefined, 0);
   const tag = marker(run);
@@ -138,4 +298,6 @@ test("portable requests share the native progress fingerprint, budget and limit"
   const late = finish(short, answer(`Check output\n${marker(short)}`));
   assert.match(short.continuation(late, 60_000)!.stopped!, /time budget/);
   assert.equal(short.used, 0);
+  assert.equal(short.adaptive!.rejections.get("time budget reached"), 1);
+  assert.equal(run.adaptive!.rejections.get("continuation limit reached"), 1);
 });

@@ -5,7 +5,12 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { compatible, loadPolicy, PERSISTENT_EFFORT } from "./src/codex.ts";
 import { CONTINUATION, Run } from "./src/run.ts";
-import { budgetLabel, explainBudget, explainLimit } from "./src/status.ts";
+import {
+  adaptiveStatus,
+  budgetLabel,
+  explainBudget,
+  explainLimit,
+} from "./src/status.ts";
 import {
   change,
   COMMANDS,
@@ -42,6 +47,7 @@ export default function insistent(pi: ExtensionAPI) {
   let run: Run | undefined;
   let detach: (() => void)[] = [];
   let last = "";
+  let lastAdaptive = "";
 
   function mode() {
     if (!run) return settings.mode;
@@ -78,9 +84,13 @@ export default function insistent(pi: ExtensionAPI) {
     if (topic === "budget") return ctx.ui.notify(explainBudget(budget), "info");
     const label =
       settings.mode === "off" ? "off" : `on · ${policy ? "codex" : "adaptive"}`;
-    const source = run?.delegated ? "Delegation · " : "";
-    const current = run
-      ? `${source}${run.used}/${settings.limit} continuations · deadline ${new Date(run.deadline).toISOString()}`
+    const source = active?.delegated ? "Delegation · " : "";
+    const deadline =
+      active && !(topic === "status" && active.adaptive)
+        ? ` · deadline ${new Date(active.deadline).toISOString()}`
+        : "";
+    const current = active
+      ? `${source}${active.used}/${settings.limit} continuations${deadline}`
       : last;
     const effort = policy?.persistentEffort
       ? `Persistent effort (API: ${PERSISTENT_EFFORT}) · ${active ? prepared(active) : "next prompt"}`
@@ -92,13 +102,20 @@ export default function insistent(pi: ExtensionAPI) {
       effort,
       current,
     ];
-    if (topic === "status")
+    if (topic === "status") {
+      if (!policy)
+        lines.push(
+          active?.adaptive ? adaptiveStatus(active.adaptive, Date.now()) : lastAdaptive,
+        );
       lines.push("For details: /insistent limit or /insistent budget");
+    }
     ctx.ui.notify(lines.filter(Boolean).join("\n"), "info");
   }
 
   function finish(ctx: ExtensionContext, reason: string) {
     if (!run) return;
+    run.adaptive?.rejectPending(reason);
+    lastAdaptive = run.adaptive ? adaptiveStatus(run.adaptive, Date.now()) : "";
     const count = run.codex ? ` · ${prepared(run)}` : "";
     const source = run.delegated ? "delegation" : "prompt";
     last = `Last ${source}: ${mode()} · ${run.used}/${settings.limit} continuations${count} · ${reason}`;
@@ -115,7 +132,7 @@ export default function insistent(pi: ExtensionAPI) {
 
   function restoreBranch(ctx: ExtensionContext) {
     finish(ctx, "branch changed");
-    last = "";
+    last = lastAdaptive = "";
     settings = restore(ctx.sessionManager.getBranch());
     if (startupMode) settings = { ...settings, mode: startupMode };
     footer(ctx);
@@ -174,7 +191,7 @@ export default function insistent(pi: ExtensionAPI) {
     const selected = settings;
     const policy = await loadPolicy(ctx.model);
     if (selected !== settings || ctx.signal?.aborted) return;
-    run = new Run(selected, policy, Date.now(), delegated);
+    run = new Run(selected, policy, Date.now(), delegated, ctx.model);
     let initialRole: "user" | "custom" | undefined = event.messageType;
     footer(ctx);
 
@@ -212,7 +229,11 @@ export default function insistent(pi: ExtensionAPI) {
         return { messages: run.project(messages, incremental, Date.now()) };
       }),
       pi.on("agent_before_settle", (event, current) => {
-        if (!run || current.signal?.aborted || current.hasPendingMessages()) return;
+        if (!run || current.signal?.aborted) return;
+        if (current.hasPendingMessages()) {
+          run.adaptive?.rejectPending("pending messages");
+          return;
+        }
         const proposal = run.continuation(event, Date.now());
         if (!proposal) return;
         if (proposal.stopped !== undefined) {
@@ -241,6 +262,16 @@ export default function insistent(pi: ExtensionAPI) {
         finish(current, aborted ? "aborted" : "settled"),
       ),
     ];
+    if (run.adaptive && ctx.model?.api === "openai-responses") {
+      const target = ctx.model;
+      const adaptive = run.adaptive;
+      detach.push(
+        pi.on("provider_stream_event", (event) => {
+          if (event.model === target.id && event.provider === target.provider)
+            adaptive.noteStream(event);
+        }),
+      );
+    }
     if (policy) {
       detach.push(
         pi.on("before_provider_request", ({ payload }, current) => {
