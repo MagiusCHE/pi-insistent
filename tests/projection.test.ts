@@ -59,6 +59,68 @@ for (const incremental of [false, true]) {
     assert.equal(run.used, 0);
   });
 
+  test(`${kind}: remaining counts are frozen at each adaptive boundary, even in the same millisecond`, () => {
+    const run = new Run(on, undefined, 0);
+    const first = answer("Check", { endTurn: false });
+    const second = answer("Recheck", { endTurn: false });
+    function schedule(reply: typeof first) {
+      run.noteAssistant(reply);
+      const entry = run.continuation(boundary(reply), 100)!;
+      assert.ok(entry.content);
+      assert.doesNotMatch(entry.content, /remaining|Time:/);
+      return reminder(entry.content, 100);
+    }
+    const one = [head, prompt, first, schedule(first)];
+    const original = run.project(one, incremental, 100);
+    assert.match(
+      JSON.stringify(original.at(-1)),
+      /Automatic continuations remaining: 2\./,
+    );
+    assert.doesNotMatch(JSON.stringify(original[0]), /continuations remaining/);
+    const two = [...one, second, schedule(second)];
+    const projected = run.project(two, incremental, 100);
+    assert.deepEqual(projected.slice(0, original.length), original);
+    assert.match(
+      JSON.stringify(projected.at(-1)),
+      /Automatic continuations remaining: 1\./,
+    );
+    assert.deepEqual(run.project(two, incremental, 3_000), projected);
+    assert.doesNotMatch(JSON.stringify(two), /continuations remaining/);
+    run.compacted = true;
+    const compacted = run.project(
+      [head, prompt, second, two.at(-1)!],
+      incremental,
+      4_000,
+    );
+    const note = JSON.stringify(compacted.at(-1));
+    assert.match(note, /After compaction/);
+    assert.match(note, /Automatic continuations remaining: 1\./);
+    assert.doesNotMatch(
+      JSON.stringify(run.project(two, incremental, run.deadline)),
+      /continuations remaining/,
+    );
+  });
+
+  test(`${kind}: projecting a checkpoint twice cannot move the following continuation's clock or count`, () => {
+    const run = new Run(on, undefined, 0);
+    const batch = [head, prompt, { ...read(10), toolName: "write" }];
+    run.noteTool("write", false);
+    run.project(batch, incremental, 1_000);
+    const reply = answer("Checking", { endTurn: false });
+    run.noteAssistant(reply);
+    const entry = run.continuation(boundary(reply), 1_500)!;
+    assert.ok(entry.content);
+    const history = [...batch, reply, reminder(entry.content, 2_000)];
+    const first = run.project(history, incremental, 2_000);
+    assert.match(JSON.stringify(first.at(-1)), /00:00:02 UTC.*remaining: 2\./);
+    assert.deepEqual(run.project(first, incremental, 5_000), first);
+    const tail = { ...reminder("Other note", 3_000), customType: "other" };
+    assert.deepEqual(run.project([...history, tail], incremental, 6_000), [
+      ...first,
+      tail,
+    ]);
+  });
+
   test(`${kind}: checkpoints stay after the batch, retries replay them and compaction drops them`, () => {
     const run = new Run(on, undefined, 0);
     const first = run.project([head, prompt], incremental, 0);

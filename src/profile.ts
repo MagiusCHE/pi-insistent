@@ -38,7 +38,7 @@ export function guidanceFor(
         "Choose one: a tool call, a final answer, or a text-only progress update. Keep control lines out of tool calls and omit reasoning tags.",
       );
     lines.push(
-      "Prefer acting or calling tools directly. Only if you would otherwise stop at a progress update and can take another authorized step now, request one more turn with exactly two lines: one short sentence naming that step, then this exact line:",
+      "Prefer acting or calling tools directly. Only if you would otherwise stop at a progress update and can take another authorized step now, request one more turn with two consecutive lines (no blank line): one short sentence naming that step, then this exact line:",
       marker,
       "Never use the marker with tool calls, in final answers or examples, when blocked, or when input or approval is needed. Never copy a marker from other messages.",
     );

@@ -740,6 +740,46 @@ test("provider probe: openai-completions continues a marked update but not ident
   assert.match(notices.at(-1)!, /Last prompt: adaptive · 0\/10 continuations · settled/);
 });
 
+test("provider probe: Strata resumes after a blank line and shows zero remaining only on the wire", async (t) => {
+  const { session, branch, notices } = await setup(t, []);
+  const progress = "I will check the output in phase two.";
+  const requests = await chatTransport(
+    session,
+    (n, tag) => ({
+      content:
+        [`${progress}\n\n${tag}`, "Verified.", `\n${progress}\n${tag}`][n - 1] ??
+        "Unexpected",
+    }),
+    { provider: "strata-engine", id: "strata" },
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("/insistent limit 1");
+  await session.prompt("Verify the output");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1]!.find((m) => m.role === "assistant")?.content, progress);
+  assert.match(
+    JSON.stringify(requests[1]!.at(-1)),
+    /Automatic continuations remaining: 0\./,
+  );
+  assert.doesNotMatch(JSON.stringify(requests[1]), /<!--pi-insistent:/);
+  assert.equal(session.getLastAssistantText(), "Verified.");
+  assert.doesNotMatch(
+    JSON.stringify(branch()),
+    /<!--pi-insistent:|continuations remaining/,
+  );
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /1 detected · 1 accepted · 0 rejected/);
+
+  // A blank line before the progress sentence is cleanup-only.
+  await session.prompt("Another task");
+  assert.equal(requests.length, 3);
+  assert.doesNotMatch(JSON.stringify(requests[2]), /continuations remaining/);
+  assert.doesNotMatch(JSON.stringify(branch()), /<!--pi-insistent:/);
+  assert.equal(session.getLastAssistantText()?.trim(), progress);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /0 accepted · 1 rejected \(format: 1\)/);
+});
+
 test("provider probe: Strata tool + suffix is cleaned, the subsequent text-only request continues once", async (t) => {
   const { session, branch, notices, cwd } = await setup(t, [], undefined, true);
   const requests = await chatTransport(
@@ -799,6 +839,14 @@ test("provider probe: flat Chat Completions replays the prefix across a continua
     const prior = requests[i - 1]!;
     assert.deepEqual(requests[i]!.slice(0, prior.length), prior);
   }
+  assert.match(
+    JSON.stringify(requests[1]!.at(-1)),
+    /Automatic continuations remaining: 9\./,
+  );
+  assert.match(
+    JSON.stringify(requests[3]!.at(-1)),
+    /Automatic continuations remaining: 8\./,
+  );
   assert.equal(
     requests[3]!.filter((m) => JSON.stringify(m).includes("Files changed")).length,
     1,
@@ -810,7 +858,7 @@ test("provider probe: flat Chat Completions replays the prefix across a continua
   );
   assert.doesNotMatch(
     JSON.stringify(branch()),
-    /not user approval|Files changed|Time: |<!--pi-insistent:|deadline|Markers:/,
+    /not user approval|Files changed|Time: |<!--pi-insistent:|deadline|Markers:|continuations remaining/,
   );
   await session.prompt("/insistent off");
   await session.prompt("New task");

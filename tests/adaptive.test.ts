@@ -76,6 +76,94 @@ test("prose, bare markers, examples and mixed text are not rewritten or restarte
   assert.equal(run.used, 0);
 });
 
+test("blank lines between progress and control normalize to the same update", () => {
+  for (const gap of ["\n\n", "\r\n\r\n", "\n \t \n\t\n\r\n"]) {
+    const run = new Run(on, undefined, 0);
+    const tag = marker(run);
+    const reply = answer(`   Check output.${gap}   ${tag}\n`);
+    const cleaned = run.noteAssistant(reply)?.message;
+    assert.deepEqual(cleaned, answer("Check output."));
+    assert.ok(run.continuation(boundary(cleaned), 1)?.content);
+    const repeated = finish(run, answer(`Check output.\n${tag}`));
+    assert.match(run.continuation(repeated, 2)!.stopped!, /repeated/);
+    assert.equal(run.used, 1);
+    assert.equal(run.adaptive!.stats.accepted, 1);
+    assert.equal(run.adaptive!.stats.rejected, 1);
+  }
+});
+
+test("blank separators do not bypass native final signals, tool handling or the deadline", () => {
+  const run = new Run(on, undefined, 0);
+  const tag = marker(run);
+  const chat = { api: "openai-completions" } as const;
+  const text = `Check output.\r\n \t\r\n${tag}</think>`;
+  const call = {
+    type: "toolCall" as const,
+    id: "1",
+    name: "read",
+    arguments: { path: tag },
+  };
+  const toolReply = answer("", {
+    ...chat,
+    stopReason: "toolUse",
+    content: [{ type: "text", text }, call],
+  });
+  const toolResult = run.noteAssistant(toolReply)?.message;
+  assert.deepEqual(toolResult?.content, [{ type: "text", text: "Check output." }, call]);
+  assert.equal(run.continuation(boundary(toolResult), 1), undefined);
+  const final = run.noteAssistant(answer(text, { ...chat, endTurn: true }))?.message;
+  assert.deepEqual(final, answer("Check output.", { ...chat, endTurn: true }));
+  assert.equal(run.continuation(boundary(final), 2), undefined);
+  const late = finish(run, answer(text, chat));
+  assert.match(run.continuation(late, run.deadline)!.stopped!, /time budget/);
+  assert.equal(run.used, 0);
+  assert.equal(run.adaptive!.stats.rejected, 3);
+});
+
+test("an otherwise isolated record with leading blank lines is cleaned but never authorizes continuation", () => {
+  const run = new Run(on, undefined, 0);
+  const tag = marker(run);
+  const progress = "\r\n \t\r\nCheck output.";
+  const original = answer(`${progress}\r\n\r\n${tag}`);
+  const cleaned = run.noteAssistant(original)?.message;
+  assert.deepEqual(cleaned, answer(progress));
+  assert.notDeepEqual(original, cleaned);
+  assert.equal(run.continuation(boundary(cleaned), 1), undefined);
+  assert.equal(run.adaptive!.rejections.get("format"), 1);
+  assert.equal(run.adaptive!.stats.accepted, 0);
+  assert.equal(run.used, 0);
+});
+
+test("blank lines never turn quoted examples, code, ambiguous controls or stale markers into requests", () => {
+  const run = new Run(on, undefined, 0);
+  const tag = marker(run);
+  const stale = marker(new Run(on, undefined, 0));
+  for (const text of [
+    `\n\n${tag}`,
+    `\n    code\n\n${tag}`,
+    `> Quote\n\n${tag}`,
+    `\`\`\`md\n\n${tag}\n\`\`\``,
+    `~~~\n\n${tag}`,
+    `Sample:\nCheck output.\n\n${tag}`,
+    `Check output.\n\n${tag}\nExtra text.`,
+    `Check output.\n\n${tag}\n${tag}`,
+    `Check output.\n\n${stale}`,
+    `Check output.\n\n${stale}\n\n${tag}`,
+    `Check output.\n\n${tag}\n\n</think>`,
+    `Check output.\n\n${tag}</think></think>`,
+    `Check output.\n\n    ${tag}`,
+    ` \tCheck output.\n${tag}`,
+    `Check output.\n \t${tag}`,
+    `Check output.\n\n  \t${tag}`,
+    `Check output.\n\u200b\n${tag}`,
+  ]) {
+    const reply = answer(text, { api: "openai-completions" });
+    assert.equal(run.noteAssistant(reply), undefined, JSON.stringify(text));
+    assert.equal(run.continuation(boundary(reply), 1), undefined);
+  }
+  assert.equal(run.used, 0);
+});
+
 test("only Chat Completions tolerates a single trailing think artifact on an otherwise exact record", () => {
   const run = new Run(on, undefined, 0);
   const tag = marker(run);

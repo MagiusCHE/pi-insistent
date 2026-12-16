@@ -49,35 +49,40 @@ export function readMarker(message: AssistantMessage, marker: string) {
   const block = texts.find((part) => part.text.includes(marker));
   if (!block) return;
   if (texts.length !== 1) return { rejected: "multiple text blocks" } as const;
-  const [line = "", tag = "", suffix, extra] = block.text.trimEnd().split(/\r?\n/, 4);
-  const progress = line.trim();
-  const control = tag.trim();
-  const exact = control === marker && suffix === undefined;
+  const offset = block.text.indexOf(marker);
+  const suffix = block.text.slice(offset + marker.length).trimEnd();
   const artifact =
     message.api === "openai-completions" &&
-    ((control === marker && suffix?.trim() === "</think>") ||
-      (suffix === undefined &&
-        control.endsWith("</think>") &&
-        control.slice(0, -"</think>".length).trimEnd() === marker));
+    /^[ \t]*(?:\r?\n[ \t]*)?<\/think>$/.test(suffix);
+  if (suffix && !artifact) return { rejected: "format" } as const;
+
+  // Ignore blank separators only before the marker. Never collapse lines
+  // after it, accept a second progress line or unindent Markdown code.
+  const prefix = block.text.slice(0, offset);
+  const lines = prefix.split(/\r?\n/);
+  const indent = lines.pop()!;
+  const [line, extra] = lines.filter((value) => /[^ \t]/.test(value));
   if (
-    !progress ||
+    !line ||
     extra !== undefined ||
-    (!exact && !artifact) ||
-    /^(?:>|```|~~~)/.test(progress) ||
-    /^(?: {4}|\t)/.test(line) ||
-    /^(?: {4}|\t)/.test(tag) ||
-    /[\r\u2028\u2029]|<\/?think>|<!--pi-insistent:continue:/i.test(progress)
+    !/^ {0,3}$/.test(indent) ||
+    !/^ {0,3}\S/.test(line) ||
+    /^(?:>|```|~~~)/.test(line.trimStart()) ||
+    /[\r\u2028\u2029]|<\/?think>|<!--pi-insistent:continue:/i.test(line)
   )
     return { rejected: "format" } as const;
 
+  // A leading blank line is outside the protocol. The isolated control is
+  // still unambiguous; remove it without authorizing another turn.
+  const leadingBlank = line !== lines[0];
+  const progress = line.trim();
+  const text = leadingBlank ? prefix.trimEnd() : progress;
   const content = message.content.map((part) =>
-    part === block ? { ...block, text: progress } : part,
+    part === block ? { ...block, text } : part,
   );
-  return {
-    message: { ...message, content },
-    progress,
-    phase: phase(block.textSignature),
-  };
+  const cleaned = { ...message, content };
+  if (leadingBlank) return { rejected: "format", message: cleaned } as const;
+  return { message: cleaned, progress, phase: phase(block.textSignature) };
 }
 
 // Pi 1.10 forwards phases but not the optional response-level end_turn on

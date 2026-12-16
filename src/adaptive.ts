@@ -118,7 +118,7 @@ export class AdaptiveTurn {
     this.stats.detected++;
     if (record.rejected) {
       this.rejected(record.rejected);
-      return;
+      return record.message ? { message: record.message } : undefined;
     }
     // Cleaning a valid record does not mean accepting it. In particular a
     // tool call already gives Pi work and must not spend a continuation.
@@ -198,6 +198,7 @@ export class AdaptiveTurn {
     const guidance = active ? this.guidance(messages.at(-1)!, options) : options.base;
     const sections = { ...head.sections, pi_insistent: guidance };
     const projected: Messages = [{ ...head, sections }];
+    const resumes: { content: string }[] = [];
     const start = messages.findLastIndex(
       (m) =>
         m.role === "user" || (m.role === "custom" && m.customType === "session-message"),
@@ -211,7 +212,9 @@ export class AdaptiveTurn {
           continue;
         }
         const note = this.notes.get(anchorFor(m)!);
-        projected.push({ ...m, content: note ? `${RESUME}\n${note}` : RESUME });
+        const resume = { ...m, content: note ? `${RESUME}\n${note}` : RESUME };
+        resumes.push(resume);
+        projected.push(resume);
         continue;
       }
       projected.push(m);
@@ -235,6 +238,11 @@ export class AdaptiveTurn {
             timestamp: m.timestamp,
           });
       }
+    }
+    // The newest boundary already spent its turn. Count backwards to keep
+    // earlier requests stable even after compaction or timestamp collisions.
+    for (const [later, resume] of resumes.reverse().entries()) {
+      resume.content += `\nAutomatic continuations remaining: ${options.remaining + later}.`;
     }
     return projected;
   }

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-16
+
+- Accept blank lines between a single adaptive progress line and its task marker, including the spacing emitted by Strata chat. Reject tab-indented records even when spaces precede the tab. Remove an unambiguous marker after a leading blank line without restarting the task.
+- Show the remaining allowance in adaptive continuation reminders without changing earlier requests or storing counts in session history. Neither Codex strategy changes.
+
 ## [0.2.0] - 2026-12-16
 
 - Tailor adaptive verification guidance for Responses, Chat Completions, Strata chat and other Pi adapters. Honor a matching `response.completed` event's `end_turn` on `openai-responses` without rewriting Pi history or changing reasoning effort.

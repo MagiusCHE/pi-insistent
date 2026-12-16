@@ -84,7 +84,9 @@ Extra requests may consume time, tokens and quota. The limits govern **only cont
 
 ### Text fallback
 
-If the model would otherwise stop at a progress update and can take another authorized step now, it can send **two lines in one text block**: a short description of the next step, then the exact random marker issued for this task. Insistent removes a valid control line before Pi saves the reply. Chat Completions also tolerates a single trailing `</think>` on the marker line or the next line. A marker alone, a stale marker, a quoted example or an ambiguous multi-block reply is left alone. While streaming, the raw text may still be visible.
+If the model would otherwise stop at a progress update and can take another authorized step now, it can send **two lines in one text block**: a short description of the next step, then the exact random marker issued for this task. Insistent tolerates blank lines between them, including lines containing only spaces or tabs. Each content line may start with up to three spaces, but not a tab. Chat Completions also tolerates a single trailing `</think>` on the marker line or the next line.
+
+Insistent removes a valid control line before Pi saves the reply. If an otherwise valid record starts with blank lines, Insistent removes the marker but rejects the request as `format`. It leaves bare or stale markers, quoted or fenced examples, extra prose and ambiguous multi-block replies untouched. While streaming, the raw text may still be visible.
 
 Cleanup and continuation are separate. A valid marker alongside a tool call is removed, but Pi handles the tool normally and Insistent spends no continuation. Tool arguments and thinking blocks are never rewritten. If the reply is eligible, only the progress text counts for repetition detection. Use `/insistent limit 0` to keep guidance without offering a marker.
 
@@ -92,7 +94,7 @@ The model is instructed not to signal when complete, blocked or awaiting input o
 
 ### Time and context
 
-The adaptive window has a fixed UTC deadline. It does not renew. Checkpoints and continuations carry a clock reading. Adapters supporting mid-conversation system messages can also get a clock update at a tool boundary after a minute. A warning appears in the final 10% of the window. None of these readings starts a request.
+The adaptive window has a fixed UTC deadline. It does not renew. Checkpoints and continuations carry a clock reading. Each outgoing continuation reminder also shows how many automatic continuations remain after that turn, including zero. The number stays with its original reminder during replay and is never saved in Pi history. Adapters supporting mid-conversation system messages can also get a clock update at a tool boundary after a minute. A warning appears in the final 10% of the window. None of these readings starts a request.
 
 Checkpoints follow the last tool result of a batch. On adapters that flatten system messages they are labelled, request-only custom messages. Insistent replays notes at their original positions within the task so ordinary tool turns can reuse the same request prefix. Compaction clears the notes. Exhausting the limit removes the marker instructions, and expiry replaces the guidance. A new adaptive task drops old reminders, keeping a neutral separator between adjacent assistant messages when needed. This preserves message order, not a guarantee of provider cache hits.
 
