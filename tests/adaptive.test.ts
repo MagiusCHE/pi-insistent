@@ -92,6 +92,127 @@ test("blank lines between progress and control normalize to the same update", ()
   }
 });
 
+test("two or three progress lines are cleaned together and the entire update guards against repetition", () => {
+  const run = new Run({ ...on, limit: 5 }, undefined, 0);
+  const tag = marker(run);
+  const verify = "I will verify `result.txt` next.";
+  const updates = [
+    `Wrote the file.\n${verify}`,
+    `Wrote the file.\nChecked its size.\n${verify}`,
+    `Wrote the file.\nChecked its contents.\n${verify}`,
+  ];
+  for (const text of updates) {
+    const reply = answer(`${text}\n${tag}`);
+    const cleaned = run.noteAssistant(reply)?.message;
+    assert.deepEqual(cleaned, answer(text));
+    assert.ok(run.continuation(boundary(cleaned), 1)?.content);
+  }
+  const repeated = answer(
+    ` Wrote the file.\r\n\r\nChecked its contents.  \r\n   ${verify}\r\n \t\r\n${tag}</think>`,
+    { api: "openai-completions" },
+  );
+  const cleaned = run.noteAssistant(repeated)?.message;
+  assert.deepEqual(cleaned?.content, [{ type: "text", text: updates.at(-1) }]);
+  assert.match(run.continuation(boundary(cleaned), 2)!.stopped!, /repeated/);
+  assert.equal(run.used, 3);
+});
+
+test("every progress line must be plain, unambiguous and within the three-line limit", () => {
+  const run = new Run(on, undefined, 0);
+  const tag = marker(run);
+  const stale = marker(new Run(on, undefined, 0));
+  const invalid = [
+    "    code",
+    " \tcode",
+    "  > quote",
+    "```ts",
+    "~~~",
+    "Example:",
+    "Sample：",
+    "**Example:**",
+    "## Example",
+    "<!--pi-insistent:continue:bad-->",
+    "<think>x</think>",
+    "\u200b",
+    stale,
+  ];
+  const bodies = [
+    "First\nSecond\nThird\nFourth",
+    "First\n\nSecond\nThird\n\nFourth",
+    `Check\n${tag}`,
+  ];
+  for (const line of invalid) {
+    bodies.push(`${line}\nCheck`, `Check\n${line}\nNext`, `Check\n${line}`);
+  }
+  for (const body of bodies) {
+    const reply = answer(`${body}\n${tag}`);
+    assert.equal(run.noteAssistant(reply), undefined);
+    assert.equal(run.continuation(boundary(reply), 1), undefined);
+  }
+  assert.equal(run.used, 0);
+  assert.equal(run.adaptive!.stats.rejected, bodies.length);
+});
+
+test("multi-line cleanup does not override final signals, tools, replacement, or a queued prompt", () => {
+  const run = new Run(on, undefined, 0);
+  const progress = "Finished the first pass.\nChecking the result.";
+  const text = `${progress}\n${marker(run)}`;
+  const call = {
+    type: "toolCall" as const,
+    id: "1",
+    name: "read",
+    arguments: { path: "test" },
+  };
+  const tools = run.noteAssistant(
+    answer("", { stopReason: "toolUse", content: [{ type: "text", text }, call] }),
+  )?.message;
+  assert.deepEqual(tools?.content, [{ type: "text", text: progress }, call]);
+  assert.equal(run.continuation(boundary(tools), 1), undefined);
+  const final = run.noteAssistant(answer(text, { endTurn: true }))?.message;
+  assert.deepEqual(final, answer(progress, { endTurn: true }));
+  assert.equal(run.continuation(boundary(final), 1), undefined);
+  run.noteAssistant(answer(text));
+  assert.equal(
+    run.continuation(boundary(answer("Finished the first pass.\nDifferent.")), 1),
+    undefined,
+  );
+  const queued = finish(run, answer(text));
+  queued.context.pendingMessages.push({ role: "user", content: "Wait", timestamp: 124 });
+  assert.equal(run.continuation(queued, 1), undefined);
+  assert.equal(run.used, 0);
+  assert.equal(run.adaptive!.stats.rejected, 4);
+});
+
+test("marker diagnostics distinguish no visible marker, a different task and malformed controls", () => {
+  const run = new Run(on, undefined, 0);
+  const tag = marker(run);
+  const stale = marker(new Run(on, undefined, 0));
+  const privateText = "Private work";
+  const malformed = "<!--pi-insistent:continue:bad-->";
+  for (const reply of [
+    answer(privateText),
+    answer("", {
+      stopReason: "toolUse",
+      content: [
+        { type: "thinking", thinking: tag },
+        { type: "toolCall", id: "call", name: "read", arguments: { path: stale } },
+      ],
+    }),
+    answer(`${privateText}\n${stale}`),
+    answer(`${privateText}\n${malformed}`),
+    answer(`${privateText}\n${tag.slice(0, -3)}`),
+    answer(`${privateText}\n${tag}\nExtra text.`),
+  ]) {
+    assert.equal(run.noteAssistant(reply), undefined);
+    assert.equal(run.continuation(boundary(reply), 1), undefined);
+  }
+  const status = adaptiveStatus(run.adaptive!, 10);
+  assert.match(status, /Marker checks: 6 · 2 absent · 1 mismatched · 3 malformed/);
+  assert.match(status, /1 detected · 0 accepted · 1 rejected \(format: 1\)/);
+  assert.doesNotMatch(status, /Private work|pi-insistent:continue/);
+  assert.equal(run.used, 0);
+});
+
 test("blank separators do not bypass native final signals, tool handling or the deadline", () => {
   const run = new Run(on, undefined, 0);
   const tag = marker(run);
@@ -123,13 +244,15 @@ test("blank separators do not bypass native final signals, tool handling or the 
 test("an otherwise isolated record with leading blank lines is cleaned but never authorizes continuation", () => {
   const run = new Run(on, undefined, 0);
   const tag = marker(run);
-  const progress = "\r\n \t\r\nCheck output.";
-  const original = answer(`${progress}\r\n\r\n${tag}`);
-  const cleaned = run.noteAssistant(original)?.message;
-  assert.deepEqual(cleaned, answer(progress));
-  assert.notDeepEqual(original, cleaned);
-  assert.equal(run.continuation(boundary(cleaned), 1), undefined);
-  assert.equal(run.adaptive!.rejections.get("format"), 1);
+  for (const progress of ["Check output.", "Check output.\nVerify the file."]) {
+    const original = answer(`\r\n \t\r\n${progress}\r\n\r\n${tag}`);
+    const cleaned = run.noteAssistant(original)?.message;
+    assert.deepEqual(cleaned, answer(progress));
+    assert.notDeepEqual(original, cleaned);
+    assert.equal(run.continuation(boundary(cleaned), 1), undefined);
+  }
+  assert.equal(run.adaptive!.rejections.get("format"), 2);
+  assert.equal(run.adaptive!.stats.malformed, 2);
   assert.equal(run.adaptive!.stats.accepted, 0);
   assert.equal(run.used, 0);
 });
@@ -285,6 +408,11 @@ test("adaptive profiles customize wording only after routing; a matching name al
   const disabled = new Run({ ...on, limit: 0 }, undefined, 0, false, strata);
   assert.doesNotMatch(guidance(disabled), /control lines|marker|pi-insistent:continue/);
   assert.equal(disabled.adaptive!.stats.offered, 0);
+  assert.equal(
+    disabled.noteAssistant(answer(`Check output.\n${marker(named)}`)),
+    undefined,
+  );
+  assert.equal(disabled.adaptive!.stats.checks, 0);
 });
 
 test("Responses evidence requires a completed envelope for this API, provider, model, ID and request", () => {

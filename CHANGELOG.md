@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-16
+
+- Accept one to three plain progress lines before the current adaptive marker. Check each line for ambiguous formatting and compare the entire normalized update to prevent repeated continuations.
+- Remove leading blank lines along with an otherwise valid marker without authorizing another turn.
+- Show how many replies were checked and distinguish absent, mismatched and malformed markers in `/insistent status` without logging their contents. Keep acceptance rates based on the current task's marker only.
+- Add offline Strata probes for consecutive delegations, including a tool call followed by a separate text-only task and a previous task's marker. Neither Codex strategy changes.
+
 ## [0.2.1] - 2026-12-16
 
 - Accept blank lines between a single adaptive progress line and its task marker, including the spacing emitted by Strata chat. Reject tab-indented records even when spaces precede the tab. Remove an unambiguous marker after a leading blank line without restarting the task.

@@ -24,6 +24,7 @@ export function adaptiveStatus(turn: AdaptiveTurn, now: number): string {
     `Adaptive profile: ${turn.profile} · elapsed ${elapsed} · deadline ${new Date(turn.deadline).toISOString()}`,
     `Requests prepared: ${s.requests} · guidance: ${s.guidance} · checkpoints: ${s.checkpoints}`,
     `Markers: ${s.offered} offered · ${s.detected} detected · ${s.accepted} accepted · ${s.rejected} rejected${reasons ? ` (${reasons})` : ""}${rate}`,
+    `Marker checks: ${s.checks} · ${s.absent} absent · ${s.mismatched} mismatched · ${s.malformed} malformed`,
     `Continuations by signal: endTurn ${s.endTurn} · commentary ${s.commentary} · marker ${s.accepted}`,
   ].join("\n");
 }

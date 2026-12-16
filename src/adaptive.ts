@@ -5,7 +5,7 @@ import type {
   ProviderStreamEvent,
 } from "@earendil-works/pi-coding-agent";
 import { guidanceFor, profileFor, type AdaptiveModel } from "./profile.ts";
-import { completedTurn, readMarker, type ProgressSignal } from "./signals.ts";
+import { completedTurn, markerMiss, readMarker, type ProgressSignal } from "./signals.ts";
 
 export const CONTINUATION = "pi-insistent:continue";
 // Pi persists the scheduler entry. Keep live instructions out of it even if
@@ -62,6 +62,10 @@ export class AdaptiveTurn {
     guidance: 0,
     checkpoints: 0,
     offered: 0,
+    checks: 0,
+    absent: 0,
+    mismatched: 0,
+    malformed: 0,
     detected: 0,
     accepted: 0,
     rejected: 0,
@@ -113,10 +117,15 @@ export class AdaptiveTurn {
   noteAssistant(message: AssistantMessage) {
     this.rejectPending("superseded");
     if (!this.marker) return;
+    this.stats.checks++;
     const record = readMarker(message, this.marker);
-    if (!record) return;
+    if (!record) {
+      this.stats[markerMiss(message)]++;
+      return;
+    }
     this.stats.detected++;
     if (record.rejected) {
+      this.stats.malformed++;
       this.rejected(record.rejected);
       return record.message ? { message: record.message } : undefined;
     }

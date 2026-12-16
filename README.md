@@ -84,11 +84,11 @@ Extra requests may consume time, tokens and quota. The limits govern **only cont
 
 ### Text fallback
 
-If the model would otherwise stop at a progress update and can take another authorized step now, it can send **two lines in one text block**: a short description of the next step, then the exact random marker issued for this task. Insistent tolerates blank lines between them, including lines containing only spaces or tabs. Each content line may start with up to three spaces, but not a tab. Chat Completions also tolerates a single trailing `</think>` on the marker line or the next line.
+If the model would otherwise stop at a progress update and can take another authorized step now, the guidance asks for one short sentence followed by the exact random marker issued for this task, on its own line. Insistent accepts **one to three nonblank lines of progress in a single text block** before that marker. Blank separators may contain spaces or tabs. Content and marker lines may start with up to three spaces, but not a tab. Chat Completions also tolerates a single trailing `</think>` on the marker line or the next line.
 
-Insistent removes a valid control line before Pi saves the reply. If an otherwise valid record starts with blank lines, Insistent removes the marker but rejects the request as `format`. It leaves bare or stale markers, quoted or fenced examples, extra prose and ambiguous multi-block replies untouched. While streaming, the raw text may still be visible.
+Insistent removes a valid control line before Pi saves the reply. Repetition detection uses the **whole update**, ignoring blank separators, line-ending differences and padding around each line. If an otherwise valid record starts with blank lines, Insistent removes them and the marker but rejects the request as `format`. It leaves bare or stale markers, block quotes, fenced or indented code, headings, labels ending in a colon, extra text after the marker and ambiguous multi-block replies untouched. The raw text may still be visible while streaming.
 
-Cleanup and continuation are separate. A valid marker alongside a tool call is removed, but Pi handles the tool normally and Insistent spends no continuation. Tool arguments and thinking blocks are never rewritten. If the reply is eligible, only the progress text counts for repetition detection. Use `/insistent limit 0` to keep guidance without offering a marker.
+Cleanup and continuation are separate. A valid marker alongside a tool call is removed, but Pi handles the tool normally and Insistent spends no continuation. Tool arguments and thinking blocks are never rewritten. Use `/insistent limit 0` to keep guidance without offering a marker.
 
 The model is instructed not to signal when complete, blocked or awaiting input or approval. **An unmarked `stop` without native evidence ends the task**, even if work remains. The extension does not guess intent from prose or run an independent review.
 
@@ -102,7 +102,15 @@ Checkpoints follow the last tool result of a batch. On adapters that flatten sys
 
 For an active or completed adaptive task, status shows the profile, elapsed time, deadline, requests prepared, guidance, new checkpoints and continuations by signal. `0/10` means no extra requests were scheduled, not that guidance was absent.
 
-`offered` counts requests containing the marker instructions. `detected` counts replies containing this task's marker in visible text. The acceptance percentage is `accepted / (accepted + rejected)` when there are decisions. For example, one marker alongside a tool and one accepted text-only update give 50%. This measures marker handling, not model quality. Rejections include a reason. These diagnostics stay in memory, contain no prompt or response text and reset on reload or branch change.
+`offered` counts requests containing the marker instructions. `detected` counts replies containing this task's exact marker in visible text. The acceptance percentage is `accepted / (accepted + rejected)` when there are decisions. For example, one marker alongside a tool and one accepted text-only update give 50%. This measures marker handling, not model quality. Rejections include a reason.
+
+`Marker checks` counts assistant replies inspected after the task first received a marker, including final answers. If `detected` is zero, check this line before assuming the handler did not run:
+
+- `absent`: no recognizable control prefix in visible text. This is normal for final answers.
+- `mismatched`: a well-formed marker was present, but not the one issued for this task. This does not identify its source.
+- `malformed`: a broken control or invalid record. An exact marker in an invalid record also counts as `detected` and `rejected`.
+
+These diagnostics stay in memory, contain no prompt, reply or marker text and reset on reload or branch change.
 
 ## Automatic Codex detection
 

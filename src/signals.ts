@@ -41,9 +41,29 @@ export function progressSignal(
     return "marker";
 }
 
-// A control record is one progress line and one task-specific control line.
-// A single orphan closing tag was observed on Chat Completions. Never strip
-// arbitrary tags, Markdown examples, tool arguments or reasoning blocks.
+const CONTROL_START = /<!--[ \t]*pi-insistent:continue\b/i;
+
+// Check each line before trimming indentation. Reject headings and labels
+// introducing examples structurally, without guessing intent from the words.
+function plainProgress(line: string) {
+  if (!/^ {0,3}[^\s\p{Cc}\p{Cf}]/u.test(line)) return false;
+  if (/[\r\u2028\u2029]|<\/?think>/i.test(line) || CONTROL_START.test(line)) return false;
+  const text = line.trim();
+  return !/^(?:>|```|~~~|#{1,6}(?:\s|$))/.test(text) && !/[:：](?:\*\*|__)?$/.test(text);
+}
+
+// Called only when the exact marker was not found. Never return another
+// task's marker or use a near match to trigger cleanup or continuation.
+export function markerMiss(message: AssistantMessage) {
+  let malformed = false;
+  for (const part of message.content) {
+    if (part.type !== "text" || !CONTROL_START.test(part.text)) continue;
+    if (/<!--pi-insistent:continue:[a-f0-9]{12}-->/.test(part.text)) return "mismatched";
+    malformed = true;
+  }
+  return malformed ? "malformed" : "absent";
+}
+
 export function readMarker(message: AssistantMessage, marker: string) {
   const texts = message.content.filter((part) => part.type === "text");
   const block = texts.find((part) => part.text.includes(marker));
@@ -56,32 +76,26 @@ export function readMarker(message: AssistantMessage, marker: string) {
     /^[ \t]*(?:\r?\n[ \t]*)?<\/think>$/.test(suffix);
   if (suffix && !artifact) return { rejected: "format" } as const;
 
-  // Ignore blank separators only before the marker. Never collapse lines
-  // after it, accept a second progress line or unindent Markdown code.
-  const prefix = block.text.slice(0, offset);
-  const lines = prefix.split(/\r?\n/);
+  const lines = block.text.slice(0, offset).split(/\r?\n/);
   const indent = lines.pop()!;
-  const [line, extra] = lines.filter((value) => /[^ \t]/.test(value));
+  const body = lines.filter((line) => /[^ \t]/.test(line));
   if (
-    !line ||
-    extra !== undefined ||
     !/^ {0,3}$/.test(indent) ||
-    !/^ {0,3}\S/.test(line) ||
-    /^(?:>|```|~~~)/.test(line.trimStart()) ||
-    /[\r\u2028\u2029]|<\/?think>|<!--pi-insistent:continue:/i.test(line)
+    !body.length ||
+    body.length > 3 ||
+    !body.every(plainProgress)
   )
     return { rejected: "format" } as const;
 
-  // A leading blank line is outside the protocol. The isolated control is
-  // still unambiguous; remove it without authorizing another turn.
-  const leadingBlank = line !== lines[0];
-  const progress = line.trim();
-  const text = leadingBlank ? prefix.trimEnd() : progress;
+  // Settlement fingerprints this same full update. Ignore blank separators,
+  // line-ending differences and incidental padding, not changes to any line.
+  const progress = body.map((line) => line.trim()).join("\n");
   const content = message.content.map((part) =>
-    part === block ? { ...block, text } : part,
+    part === block ? { ...block, text: progress } : part,
   );
   const cleaned = { ...message, content };
-  if (leadingBlank) return { rejected: "format", message: cleaned } as const;
+  // Leading blank lines are cleanup-only, even for an otherwise valid record.
+  if (body[0] !== lines[0]) return { rejected: "format", message: cleaned } as const;
   return { message: cleaned, progress, phase: phase(block.textSignature) };
 }
 

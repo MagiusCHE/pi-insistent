@@ -775,7 +775,7 @@ test("provider probe: Strata resumes after a blank line and shows zero remaining
   assert.equal(requests.length, 3);
   assert.doesNotMatch(JSON.stringify(requests[2]), /continuations remaining/);
   assert.doesNotMatch(JSON.stringify(branch()), /<!--pi-insistent:/);
-  assert.equal(session.getLastAssistantText()?.trim(), progress);
+  assert.equal(session.getLastAssistantText(), progress);
   await session.prompt("/insistent status");
   assert.match(notices.at(-1)!, /0 accepted · 1 rejected \(format: 1\)/);
 });
@@ -822,6 +822,99 @@ test("provider probe: Strata tool + suffix is cleaned, the subsequent text-only 
   await session.reload();
   await session.prompt("/insistent status");
   assert.doesNotMatch(notices.at(-1)!, /Markers:|Last delegation/);
+});
+
+for (const [label, progress] of [
+  ["one-line", "I will check `probe.txt` next."],
+  ["two-line", "The write is complete.\nI will check `probe.txt` next."],
+] as const) {
+  test(`provider probe: consecutive idle Strata delegations, tool call then a ${label} progress update`, async (t) => {
+    const { session, branch, notices, cwd } = await setup(t, [], undefined, true);
+    const tags: string[] = [];
+    const requests = await chatTransport(
+      session,
+      (n, tag) => {
+        tags.push(tag);
+        if (n === 1) return { content: `Write the probe.\n${tag}`, write: true };
+        if (n === 3) return { content: `${progress}\n${tag}` };
+        return { content: "Done." };
+      },
+      { provider: "strata-engine", id: "strata" },
+    );
+    await session.prompt("/insistent on");
+    const send = (task: string) =>
+      session.sendCustomMessage(delegation(task), { triggerTurn: true });
+    await send("Write the probe");
+    assert.equal(session.isIdle, true);
+    await send("Check the probe");
+    assert.equal(requests.length, 4);
+    assert.equal(await readFile(join(cwd, "probe.txt"), "utf8"), "ok");
+    assert.ok(tags[0] && tags[2]);
+    assert.equal(tags[0], tags[1]);
+    assert.equal(tags[2], tags[3]);
+    assert.notEqual(tags[0], tags[2]);
+    assert.equal(requests[3]!.at(-2)!.content, progress);
+    assert.match(JSON.stringify(requests[3]!.at(-1)), /remaining: 9\./);
+    assert.deepEqual(
+      branch().flatMap((e) => (e.type === "custom_message" ? [e.customType] : [])),
+      ["session-message", "session-message", CONTINUATION],
+    );
+    assert.doesNotMatch(JSON.stringify(branch()), /<!--pi-insistent:|Marker checks:/);
+    await session.prompt("/insistent status");
+    assert.match(
+      notices.at(-1)!,
+      /Last delegation: adaptive · 1\/10 continuations · settled/,
+    );
+    assert.match(notices.at(-1)!, /1 detected · 1 accepted · 0 rejected/);
+    assert.match(
+      notices.at(-1)!,
+      /Marker checks: 2 · 1 absent · 0 mismatched · 0 malformed/,
+    );
+  });
+}
+
+test("provider probe: a previous delegation's marker is diagnosed without reuse or leakage into status", async (t) => {
+  const { session, branch, notices } = await setup(t, []);
+  let previous = "";
+  const requests = await chatTransport(
+    session,
+    (n, tag) => {
+      if (n === 1) previous = tag;
+      if (n === 2) return { content: `Private update.\n${previous}` };
+      if (n === 3) return { content: `One.\nTwo.\nThree.\n${tag}` };
+      return { content: "Done." };
+    },
+    { provider: "strata-engine", id: "strata" },
+  );
+  await session.prompt("/insistent on");
+  const send = () =>
+    session.sendCustomMessage(delegation("Check the task"), { triggerTurn: true });
+  await send();
+  await send();
+  assert.equal(requests.length, 2);
+  assert.ok(previous);
+  assert.equal(session.getLastAssistantText(), `Private update.\n${previous}`);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /0 detected · 0 accepted · 0 rejected/);
+  assert.match(
+    notices.at(-1)!,
+    /Marker checks: 1 · 0 absent · 1 mismatched · 0 malformed/,
+  );
+  assert.doesNotMatch(notices.at(-1)!, /Private update|pi-insistent:continue/);
+  await send();
+  assert.equal(requests.length, 4);
+  assert.equal(requests[3]!.at(-2)!.content, "One.\nTwo.\nThree.");
+  assert.equal(
+    branch().filter((e) => e.type === "custom_message" && e.customType === CONTINUATION)
+      .length,
+    1,
+  );
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /1 accepted · 0 rejected/);
+  assert.match(
+    notices.at(-1)!,
+    /Marker checks: 2 · 1 absent · 0 mismatched · 0 malformed/,
+  );
 });
 
 test("provider probe: flat Chat Completions replays the prefix across a continuation and tool batch, not after off", async (t) => {
