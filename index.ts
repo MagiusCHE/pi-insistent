@@ -191,7 +191,7 @@ export default function insistent(pi: ExtensionAPI) {
       }),
       pi.on("message_end", ({ message }) => {
         if (!run) return;
-        if (message.role === "assistant") run.lastAssistant = message.timestamp;
+        if (message.role === "assistant") return run.noteAssistant(message);
         if (message.role === "toolResult")
           run.noteTool(message.toolName, message.isError);
       }),

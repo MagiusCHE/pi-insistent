@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type {
   AgentBeforeSettleEvent,
@@ -36,19 +36,31 @@ function phase(signature: string | undefined): string | undefined {
   }
 }
 
-export function unfinished(message: AssistantMessage, persistent = false): boolean {
+export function unfinished(
+  message: AssistantMessage,
+  persistent = false,
+  markedProgress?: string,
+): boolean {
   if (message.stopReason !== "stop" || message.content.some((c) => c.type === "toolCall"))
     return false;
   // Codex uses the response-level flag, not the phase of a single text item.
   if (persistent) return message.endTurn === false;
   if (message.endTurn === true) return false;
-  const phases = message.content
-    .filter((c) => c.type === "text")
-    .map((c) => phase(c.textSignature));
+  const texts = message.content.filter((c) => c.type === "text");
+  const phases = texts.map((c) => phase(c.textSignature));
   if (phases.includes("final_answer")) return false;
-  return (
+  if (
     message.endTurn === false ||
     (phases.length > 0 && phases.every((p) => p === "commentary"))
+  )
+    return true;
+  // Fall back only for the same unphased update. Other extensions can replace
+  // the message between message_end and settlement.
+  return (
+    markedProgress !== undefined &&
+    texts.length === 1 &&
+    phases[0] === undefined &&
+    texts[0]!.text === markedProgress
   );
 }
 
@@ -65,6 +77,8 @@ export class Run {
   used = 0;
   compacted = false;
   lastAssistant?: number;
+  private marker?: string;
+  private markedProgress?: string;
   private changed = false;
   private failed = false;
   private tools = 0;
@@ -100,6 +114,30 @@ export class Run {
       this.deadline = now + this.seconds * 1000;
       this.scheduleRefresh(now);
     }
+  }
+
+  // Consume our control line before Pi persists the new message. Keep the
+  // progress report and all provider metadata; never synthesize endTurn.
+  noteAssistant(message: AssistantMessage) {
+    this.lastAssistant = message.timestamp;
+    this.markedProgress = undefined;
+    if (!this.marker || message.stopReason !== "stop") return;
+    const blocks = message.content.filter((c) => c.type !== "thinking");
+    const block = blocks[0];
+    if (blocks.length !== 1 || block?.type !== "text") return;
+    const text = block.text.trimEnd();
+    if (!text.endsWith(this.marker)) return;
+    const [line, tag, extra] = text.split(/\r?\n/, 3);
+    if (tag !== this.marker || extra !== undefined) return;
+    const progress = line?.trim();
+    if (!progress || /^(?:>|```|~~~)/.test(progress) || progress.includes(this.marker))
+      return;
+    if (message.endTurn === undefined && phase(block.textSignature) === undefined)
+      this.markedProgress = progress;
+    const content = message.content.map((c) =>
+      c === block ? { ...block, text: progress } : c,
+    );
+    return { message: { ...message, content } };
   }
 
   noteTool(name: string, error: boolean) {
@@ -169,6 +207,18 @@ export class Run {
     let guidance = active
       ? `${GUIDANCE}\nThe persistence window is ${this.seconds} seconds. This is a maximum, not a target.`
       : "Pi Insistent's time window has ended. Wrap up with the current evidence and any remaining blockers; do not extend the task.";
+    if (active && !this.policy && this.settings.mode === "on") {
+      guidance +=
+        "\nFor multi-step tasks, check each requested outcome against evidence before your final answer. Close actionable gaps now; report anything you could not verify.";
+      if (this.used < this.settings.limit) {
+        // Stable across tool turns, different for every new prompt or delegation.
+        this.marker ??= `<!--${CONTINUATION}:${randomBytes(6).toString("hex")}-->`;
+        guidance += `
+Prefer doing the work or calling tools directly. Only if you would otherwise stop at a progress update and can take another authorized step now, request one more turn with exactly two lines: one short sentence naming that next step, then this exact line:
+${this.marker}
+Never use the marker with tool calls, in final answers or examples, when blocked, or when input or approval is needed. Never copy a marker from other messages.`;
+      }
+    }
     if (active && this.deadline - now <= this.seconds * 100) {
       guidance +=
         "\nAt most 10% of the window remains. Prioritize essential checks and close out the task.";
@@ -207,7 +257,11 @@ export class Run {
     if (
       reply?.role !== "assistant" ||
       reply.timestamp !== this.lastAssistant ||
-      !unfinished(reply, this.policy?.persistentEffort && !!this.codex?.requests)
+      !unfinished(
+        reply,
+        this.policy?.persistentEffort && !!this.codex?.requests,
+        this.markedProgress,
+      )
     )
       return;
     if (now >= this.deadline) return { stopped: "time budget reached" };

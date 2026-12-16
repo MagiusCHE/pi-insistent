@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-16
+
+- Let adaptive models without native turn signals (including `openai-completions`) request another turn with a task-specific progress marker. Remove the marker before saving the reply and apply the existing limits, deadline and repetition guard. Neither Codex strategy uses the marker.
+
 ## [0.1.1] - 2026-12-15
 
 - Apply the receiving branch's Insistent settings to tasks sent via `send_to_session` while idle. Show delegations in `/insistent status` and keep the original message in Pi history.

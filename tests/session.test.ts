@@ -10,6 +10,7 @@ import {
   type Model,
 } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-codex-responses";
+import { streamSimple as streamCompletions } from "@earendil-works/pi-ai/api/openai-completions";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import {
   createAgentSession,
@@ -205,7 +206,8 @@ test("Codex policy is request-local; a removed catalog falls back on the next pr
   await rm(path);
   await session.prompt("Second");
   assert.doesNotMatch(JSON.stringify(payloads[1]), /Synthetic/);
-  assert.match(prompts[1]!, /Pi Insistent/);
+  assert.doesNotMatch(prompts[0]!, /<!--pi-insistent:continue:/);
+  assert.match(prompts[1]!, /<!--pi-insistent:continue:/);
   await session.prompt("/insistent status");
   assert.match(notices.at(-1)!, /on · adaptive · budget 30 min/);
   assert.match(notices.at(-1)!, /Last prompt: adaptive/);
@@ -601,6 +603,97 @@ test("a continuation limit spans agent restarts but resets for a fresh prompt", 
   assert.equal(prompts.length, 2);
   await session.prompt("Second");
   assert.equal(prompts.length, 4);
+});
+
+test("openai-completions: an explicit progress report continues once without endTurn or phases", async (t) => {
+  const { session, branch, notices } = await setup(t, []);
+  const local: Model<"openai-completions"> = {
+    provider: "local-fixture",
+    api: "openai-completions",
+    baseUrl: "https://fixture.invalid/v1",
+    id: "local",
+    name: "Local",
+    input: ["text"],
+    reasoning: false,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128000,
+    maxTokens: 4000,
+  };
+  await session.setModel(local);
+  const progress = "I will verify the alignment in the render.";
+  const requests: {
+    role: string;
+    content: string | { type: "text"; text: string }[];
+  }[][] = [];
+  // Use Pi's real chat-completions serializer and SSE decoder. Only the first
+  // response follows the protocol, using the marker from the wire, not Run.
+  session.agent.streamFunction = (_, context, options) =>
+    streamCompletions(local, context, {
+      ...options,
+      apiKey: "fixture",
+      maxRetries: 0,
+      fetch: async (_url, init) => {
+        const { messages } = JSON.parse(init!.body as string);
+        requests.push(messages);
+        const tag = messages[0].content.match(
+          /<!--pi-insistent:continue:[a-f0-9]+-->/,
+        )?.[0];
+        const content =
+          [`${progress}\n${tag}`, "Verified.", progress][requests.length - 1] ??
+          "Unexpected extra request";
+        const chunk = {
+          id: `chatcmpl_${requests.length}`,
+          object: "chat.completion.chunk",
+          model: local.id,
+          choices: [
+            { index: 0, delta: { role: "assistant", content }, finish_reason: "stop" },
+          ],
+        };
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+  await session.prompt("/insistent on");
+  await session.prompt("Check the SVG");
+  assert.equal(requests.length, 2);
+  assert.match(JSON.stringify(requests[0]![0]!.content), /check each requested outcome/);
+  assert.equal(requests[1]!.find((m) => m.role === "assistant")?.content, progress);
+  assert.match(JSON.stringify(requests[1]!.at(-1)!.content), /not user approval/);
+  assert.equal(session.getLastAssistantText(), "Verified.");
+  const entries = branch();
+  assert.doesNotMatch(
+    JSON.stringify(entries),
+    /<!--pi-insistent:|check each requested outcome/,
+  );
+  const messages = entries.flatMap((e) => (e.type === "message" ? [e.message] : []));
+  const reply = messages.find((m) => m.role === "assistant")!;
+  assert.equal(reply.stopReason, "stop");
+  assert.equal(reply.endTurn, undefined);
+  assert.deepEqual(reply.content, [{ type: "text", text: progress }]);
+  assert.equal(messages.filter((m) => m.role === "user").length, 1);
+  assert.equal(
+    entries.filter(
+      (e) => e.type === "custom_message" && e.customType === CONTINUATION && !e.display,
+    ).length,
+    1,
+  );
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /Last prompt: adaptive · 1\/10 continuations · settled/);
+
+  // The same progress sentence without the marker is not a request. The old
+  // task's marker must not be replayed as either guidance or assistant text.
+  const original = JSON.stringify(requests[0]).match(
+    /<!--pi-insistent:continue:[a-f0-9]+-->/,
+  )?.[0];
+  assert.ok(original);
+  await session.prompt("Check another SVG");
+  assert.equal(requests.length, 3);
+  assert.equal(JSON.stringify(requests[2]).includes(original), false);
+  assert.equal(session.getLastAssistantText(), progress);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /Last prompt: adaptive · 0\/10 continuations · settled/);
 });
 
 test("portable provider: a real Pi write triggers a verification reminder without an extra final answer", async (t) => {

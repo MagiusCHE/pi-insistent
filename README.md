@@ -69,10 +69,18 @@ For example, `/insistent limit 3` and `/insistent budget 15` allow up to three a
 
 1. **At a new user prompt or eligible delegation**, it opens one time window and one continuation counter. It adds request-local guidance about the actual deliverable, verification and when to stop. Other custom notifications don't start a job.
 2. **During tool use**, portable guidance reacts to `write` or `edit`, a tool failure, eight more tool results, or a successful compaction. On requests using Codex Persistent effort, the model's own instructions and clock replace those reminders. There is no separate evaluator model. Pi retains control of tools, retry policy and compaction.
-3. **Before Pi settles**, only a clean `stop` is eligible. With Persistent effort, the response-level `end_turn: false` is decisive, even when a text item says `final_answer`. Without that flag a final answer ends the task. The portable fallback also recognizes exclusively `commentary` text signatures without an explicit end, and never reopens a final answer. `endTurn: true`, errors, aborts, truncation and tool calls are not restarted. Plain text such as “I will check” is **not** a signal.
+3. **Before Pi settles**, only a clean `stop` is eligible. With Persistent effort, the response-level `end_turn: false` is decisive, even when a text item says `final_answer`. Without Persistent effort, Insistent recognizes `end_turn: false` or exclusively `commentary` text signatures unless the reply is explicitly final. Adaptive runs can also use the progress marker below. `endTurn: true`, errors, aborts, truncation and tool calls are not restarted. Plain text such as “I will check” is **not** a signal.
 4. **On continuation**, Pi appends a hidden, extension-authored `pi-insistent:continue` message and schedules the next request through `agent_before_settle`. Pi stores this scheduling marker in the session. Insistent removes it from Persistent requests; on the portable path it is user-role context, not a human command or an approval. New user steering, a queued follow-up, a model change or failed compaction disarms the old task. Existing continuation proposals take precedence. Repeating the same update without a successful intervening tool result stops the loop.
 
 Extra requests may consume time, tokens and quota. The limits govern **only continuations requested by Pi Insistent**. They never kill an in-flight call or stop Pi's ordinary tool loop. No timers run in the background. The extension cannot guarantee correctness or enforce permissions; keep your normal safeguards enabled.
+
+## Adaptive continuations
+
+Some Pi adapters, including `openai-completions`, do not supply `endTurn` or message phases. With `/insistent on`, the **adaptive** strategy gives the model a way to ask for another turn without changing provider or installing a tool. Neither Codex strategy (Persistent or guidance only) uses this protocol.
+
+For multi-step work the model is asked to check each requirement against the evidence before finishing. If it would otherwise stop at a progress update and can take another authorized step immediately, it can reply with exactly two lines in one text block: a short description of the next step and an exact marker issued for this task. Insistent removes the control line before Pi saves the message. Only the progress text counts for repetition detection. A marker alone, a marker from a previous task or an example in a code block does not qualify.
+
+The model is instructed not to signal when complete, blocked or waiting for input or approval. **The model must follow the instructions and emit the marker.** This is not a native provider flag or an independent review. An unmarked `stop` without native evidence ends the task, even if work remains. `0/10` means no extra requests were scheduled by Insistent, not that the guidance was absent. Use `/insistent limit 0` to keep guidance without offering the marker.
 
 ## Automatic Codex detection
 
@@ -101,7 +109,7 @@ pnpm test
 pnpm format:check
 ```
 
-The tests use Node's test runner, in-memory Pi sessions and temporary directories under `.pi/`. The Codex integration test exercises Pi's real request serializer and response decoder with a synthetic catalog and an in-memory SSE transport. No provider account or network is required. Pi loads TypeScript directly from `index.ts`.
+The tests use Node's test runner, in-memory Pi sessions and temporary directories under `.pi/`. The Codex and Chat Completions integration tests exercise Pi's real request serializers and response decoders with synthetic data and an in-memory SSE transport. No provider account or network is required. Pi loads TypeScript directly from `index.ts`.
 
 Add English notes to `CHANGELOG.md` under `[Unreleased]`. `pnpm release -- --version X.Y.Z` updates the version, moves the notes, runs typechecking and tests, then creates a hashed npm tarball and `dist/release-manifest.json`. **Preparation never publishes.**
 
