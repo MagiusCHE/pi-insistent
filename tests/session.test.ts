@@ -35,6 +35,7 @@ async function setup(
   replies: AssistantMessage[],
   other?: (pi: ExtensionAPI) => void,
   portable = false,
+  order: "before" | "after" = "before",
 ) {
   const root = resolve(".pi");
   await mkdir(root, { recursive: true });
@@ -48,7 +49,7 @@ async function setup(
   });
   const settingsManager = SettingsManager.inMemory({
     compaction: { enabled: false },
-    retry: { enabled: false },
+    retry: { enabled: false, maxRetries: 1, baseDelayMs: 1 },
   });
   const resourceLoader = new DefaultResourceLoader({
     cwd,
@@ -59,7 +60,11 @@ async function setup(
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
-    extensionFactories: other ? [other, insistent] : [insistent],
+    extensionFactories: !other
+      ? [insistent]
+      : order === "before"
+        ? [other, insistent]
+        : [insistent, other],
     systemPromptOverride: () => "Original system instructions",
   });
   await resourceLoader.reload();
@@ -134,6 +139,9 @@ async function setup(
   t.after(() => assert.deepEqual(errors, []));
   return {
     session,
+    handlers: () =>
+      resourceLoader.getExtensions().extensions.find((e) => e.commands.has("insistent"))!
+        .handlers,
     prompts,
     contexts,
     payloads,
@@ -313,11 +321,14 @@ test("Pi's Codex serializer sends Persistent across a pinned effort, then restor
 
 // Contract for the current Pi adapter/catalog pairing, not a model allowlist or
 // a snapshot of upstream instructions. Future catalog text and budgets can vary.
-test("provider probe: adaptive → Astra Persistent → adaptive isolates the catalog from both tasks", async (t) => {
+test("provider probe: Adaptive → Astra Persistent → guidance only → Adaptive → off", async (t) => {
   const { session, cwd, notices, prompts, branch } = await setup(t, [
     progress(),
     done(),
     done(),
+    done(),
+    done(),
+    progress(),
   ]);
   const portable = getBuiltinModel("anthropic", "claude-sonnet-4-6");
   const astra = getBuiltinModel("openai-codex", "gpt-6.3-astra");
@@ -352,10 +363,39 @@ test("provider probe: adaptive → Astra Persistent → adaptive isolates the ca
     /Last prompt: codex · persistent · 1\/10 continuations · 2 requests prepared/,
   );
   assert.doesNotMatch(notices.at(-1)!, /marker|checkpoint/i);
+  const path = join(cwd, "models_cache.json");
+  await writeFile(
+    path,
+    JSON.stringify({ models: [{ ...entry, supported_reasoning_levels: [] }] }),
+  );
+  const guided = captureCodex(session, 1);
+  await session.prompt("Guidance only");
+  assert.equal(guided.length, 1);
+  assert.equal(guided[0]!.reasoning.effort, "max");
+  assert.match(JSON.stringify(guided), /Synthetic model guidance/);
+  assert.doesNotMatch(
+    JSON.stringify(guided),
+    /current_time_reminder|<!--pi-insistent:|"disabled"/,
+  );
+  await session.prompt("/insistent status");
+  assert.match(
+    notices.at(-1)!,
+    /guidance only · 0\/10 continuations · 1 request prepared/,
+  );
   session.agent.streamFunction = transport;
+  await writeFile(path, JSON.stringify({ models: [entry, entry] }));
+  await session.prompt("Ambiguous");
+  assert.match(prompts.at(-1)!, /<!--pi-insistent:continue:/);
+  await rm(path);
+  await session.prompt("Missing");
+  assert.match(prompts.at(-1)!, /<!--pi-insistent:continue:/);
   await session.setModel(portable);
   await session.prompt("Third task");
   assert.match(prompts.at(-1)!, /<!--pi-insistent:continue:/);
+  await session.prompt("/insistent off");
+  await session.prompt("Ordinary");
+  assert.equal(prompts.length, 6);
+  assert.doesNotMatch(prompts.at(-1)!, /Pi Insistent|<!--pi-insistent:/);
   assert.doesNotMatch(
     JSON.stringify(branch()),
     /Synthetic model guidance|current_time_reminder|<!--pi-insistent:/,
@@ -666,6 +706,208 @@ test("an earlier extension's continuation is not duplicated or overwritten", asy
     branch().flatMap((e) => (e.type === "custom_message" ? [e.customType] : [])),
     ["other"],
   );
+});
+
+for (const [action, requestsExpected, saved, observed] of [
+  ["no veto", 2, 1, 1],
+  ["late veto", 1, 1, 0],
+  ["late veto and remove", 1, 0, 0],
+  ["late abort", 1, 1, 0],
+  ["late replacement", 2, 0, 0],
+  ["identical copy", 2, 1, 1],
+  ["missing ID from start", 2, 1, 1],
+  ["change ID", 1, 0, 0],
+  ["remove ID", 1, 0, 0],
+  ["change provider", 1, 0, 0],
+  ["change model", 1, 0, 0],
+  ["change reported model", 1, 0, 0],
+  ["change API", 1, 0, 0],
+  ["change text", 1, 0, 0],
+  ["change timestamp", 1, 0, 0],
+] as const) {
+  test(`provider probe: Adaptive settlement with a later handler — ${action}`, async (t) => {
+    let proposals = 0;
+    const { session, branch, notices } = await setup(
+      t,
+      [],
+      (pi) => {
+        pi.on("message_end", ({ message }) => {
+          if (message.role !== "assistant") return;
+          if (action === "missing ID from start") {
+            assert.equal(message.responseId, undefined);
+            return { message: structuredClone(message) };
+          }
+          if (message.responseId !== "chatcmpl_1") return;
+          const copy = structuredClone(message);
+          switch (action) {
+            case "identical copy":
+              break;
+            case "change ID":
+              copy.responseId = "different";
+              break;
+            case "remove ID":
+              delete copy.responseId;
+              break;
+            case "change provider":
+              copy.provider = "different";
+              break;
+            case "change model":
+              copy.model = "different";
+              break;
+            case "change reported model":
+              copy.responseModel = "different";
+              break;
+            case "change API":
+              copy.api = "openai-responses";
+              break;
+            case "change text":
+              copy.content = [{ type: "text", text: "Replaced" }];
+              break;
+            case "change timestamp":
+              copy.timestamp++;
+              break;
+            default:
+              return;
+          }
+          return { message: copy };
+        });
+        pi.on("agent_before_settle", (event, ctx) => {
+          if (!event.continue) return;
+          proposals++;
+          if (action === "late veto") return { continue: false };
+          if (action === "late veto and remove") return { continue: false, entries: [] };
+          if (action === "late abort") ctx.abort();
+          if (action === "late replacement")
+            return {
+              continue: true,
+              entries: [
+                {
+                  type: "custom_message",
+                  customType: "other",
+                  display: false,
+                  content: "Other reminder",
+                },
+              ],
+            };
+        });
+      },
+      false,
+      "after",
+    );
+    const requests = await chatTransport(session, (n, tag) => ({
+      content: n === 1 ? `Checking\n${tag}` : "Verified",
+      id: action === "missing ID from start" ? null : undefined,
+    }));
+    await session.prompt("/insistent on");
+    await session.prompt("Check");
+    await session.prompt("/insistent status");
+    const status = notices.at(-1)!;
+    assert.deepEqual(
+      {
+        requests: requests.length,
+        saved: branch().filter(
+          (e) => e.type === "custom_message" && e.customType === CONTINUATION,
+        ).length,
+        proposals,
+        observed: Number(status.match(/Last prompt: adaptive · (\d+)\/10/)?.[1]),
+        final: session.getLastAssistantText(),
+      },
+      {
+        requests: requestsExpected,
+        saved,
+        proposals: action.startsWith("late ") ? 1 : observed,
+        observed,
+        final:
+          action === "change text"
+            ? "Replaced"
+            : requestsExpected === 2
+              ? "Verified"
+              : "Checking",
+      },
+    );
+    if (action === "late replacement") {
+      assert.match(JSON.stringify(requests[1]), /Other reminder/);
+      assert.doesNotMatch(JSON.stringify(requests[1]), /automated continuation/i);
+    }
+    const proposed = action.startsWith("late ") ? 1 : observed;
+    const unknown = Number(action === "late replacement");
+    assert.ok(
+      status.includes(
+        `Proposed: ${proposed} · resume observed: ${observed} · reply observed: ${observed} · unconfirmed: ${unknown} · not observed: ${proposed - observed - unknown}`,
+      ),
+      status,
+    );
+    assert.match(status, new RegExp(`Reserved: ${proposed}/10`));
+    assert.ok(
+      status.includes(
+        `Proposals by signal: endTurn 0 · commentary 0 · marker ${proposed}`,
+      ),
+      status,
+    );
+    assert.match(status, new RegExp(`1 detected · ${proposed} accepted`));
+    assert.doesNotMatch(
+      JSON.stringify(branch()),
+      /Reserved:|resume observed|reply observed|unconfirmed|<!--pi-insistent:/,
+    );
+  });
+}
+
+test("provider probe: an old boundary cannot confirm a later handler's continuation or move a count", async (t) => {
+  let proposals = 0;
+  const { session, notices } = await setup(
+    t,
+    [],
+    (pi) => {
+      pi.on("agent_before_settle", (event) => {
+        if (!event.continue || ++proposals !== 2) return;
+        return {
+          continue: true,
+          entries: [
+            {
+              type: "custom_message",
+              customType: "other",
+              display: false,
+              content: "Own task",
+            },
+          ],
+        };
+      });
+    },
+    false,
+    "after",
+  );
+  const requests = await chatTransport(session, (n, tag) => ({
+    content: [`One\n${tag}`, `Two\n${tag}`, "Done"][n - 1]!,
+  }));
+  await session.prompt("/insistent on");
+  await session.prompt("/insistent limit 2");
+  await session.prompt("Check");
+  await session.prompt("/insistent status");
+  assert.equal(requests.length, 3);
+  assert.match(
+    notices.at(-1)!,
+    /Proposed: 2 · resume observed: 1 · reply observed: 1 · unconfirmed: 1 · not observed: 0/,
+  );
+  assert.match(notices.at(-1)!, /Reserved: 2\/2/);
+  assert.match(JSON.stringify(requests[1]!.at(-1)), /remaining: 1/);
+  assert.deepEqual(requests[2]!.slice(1, requests[1]!.length), requests[1]!.slice(1));
+  assert.doesNotMatch(JSON.stringify(requests[2]), /<!--pi-insistent:/);
+});
+
+test("provider probe: a projected continuation is distinct from an observed reply", async (t) => {
+  const { session, notices } = await setup(t, [progress(), done()]);
+  const transport = session.agent.streamFunction;
+  let calls = 0;
+  session.agent.streamFunction = async (...args) => {
+    if (++calls === 2) await session.prompt("/insistent status");
+    return transport(...args);
+  };
+  await session.prompt("/insistent on");
+  await session.prompt("Check");
+  assert.match(notices.at(-1)!, /Proposed: 1 · resume observed: 1 · reply observed: 0/);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /Proposed: 1 · resume observed: 1 · reply observed: 1/);
+  assert.equal(calls, 2);
 });
 
 test("a continuation limit spans agent restarts but resets for a fresh prompt", async (t) => {
@@ -1027,6 +1269,21 @@ test("provider probe: Responses combines matched end_turn and commentary, honors
   assert.match(notices.at(-1)!, /endTurn 0 · commentary 0 · marker 0/);
 });
 
+test("provider probe: a Responses provider without IDs can use a marker but cannot supply correlated end_turn", async (t) => {
+  const { session, branch, notices } = await setup(t, []);
+  const requests = await responsesTransport(session, [
+    { noId: true, marker: true },
+    { noId: true, end_turn: false },
+  ]);
+  await session.prompt("/insistent on");
+  await session.prompt("Check");
+  await session.prompt("/insistent status");
+  assert.equal(requests.length, 2);
+  assert.equal(session.getLastAssistantText(), "Report 2");
+  assert.match(notices.at(-1)!, /endTurn 0 · commentary 0 · marker 1/);
+  assert.doesNotMatch(JSON.stringify(branch()), /endTurn|end_turn|<!--pi-insistent:/);
+});
+
 test("provider probe: Responses honors limit zero, and status is read-only mid-request", async (t) => {
   const { session, notices, branch } = await setup(t, []);
   const requests = await responsesTransport(session, [{ end_turn: false }]);
@@ -1131,3 +1388,746 @@ test("aborting at the first response cannot start a second request", async (t) =
   assert.equal(prompts.length, 1);
   assert.equal(session.isStreaming, false);
 });
+
+test("disabling at settlement closes the proposal without resubmitting or erasing history", async (t) => {
+  const { session, branch, notices } = await setup(
+    t,
+    [progress()],
+    (pi) => {
+      pi.on("agent_before_settle", async ({ continue: proposed }) => {
+        if (!proposed) return;
+        await session.prompt("/insistent off");
+        return { continue: false };
+      });
+    },
+    false,
+    "after",
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("Check");
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /Last prompt: adaptive · 0\/10 continuations · disabled/);
+  assert.match(
+    notices.at(-1)!,
+    /Proposed: 1 · resume observed: 0 · reply observed: 0 · unconfirmed: 0 · not observed: 1/,
+  );
+  const saved = branch().filter(
+    (e) => e.type === "custom_message" && e.customType === CONTINUATION,
+  );
+  assert.equal(saved.length, 1);
+  assert.doesNotMatch(
+    JSON.stringify(saved),
+    /remaining|Reserved|observed|<!--pi-insistent:/,
+  );
+});
+
+for (const reason of ["compaction failed", "model changed", "branch changed"] as const) {
+  test(`a pending Adaptive proposal closes before the next task when the run ends with "${reason}"`, async (t) => {
+    let closed = false;
+    const { session, handlers, notices, prompts } = await setup(
+      t,
+      [progress(), progress(), done()],
+      (pi) => {
+        pi.on("agent_before_settle", async (event, ctx) => {
+          if (!event.continue || closed) return;
+          closed = true;
+          if (reason === "compaction failed") {
+            await session.extensionRunner.emit({
+              type: "session_compact_failed",
+              reason: "threshold",
+              fromExtension: false,
+              willRetry: false,
+              aborted: false,
+            });
+          } else if (reason === "model changed") {
+            await session.extensionRunner.emit({
+              type: "model_select",
+              source: "set",
+              previousModel: ctx.model,
+              model: getBuiltinModel("anthropic", "claude-sonnet-4-6"),
+            });
+          } else {
+            await session.extensionRunner.emit({
+              type: "session_tree",
+              oldLeafId: null,
+              newLeafId: ctx.sessionManager.getLeafId(),
+            });
+          }
+          return { continue: false };
+        });
+      },
+      false,
+      "after",
+    );
+    await session.prompt("/insistent on");
+    await session.prompt("First");
+    assert.ok(closed);
+    assert.equal(prompts.length, 1);
+    assert.equal(handlers().get("agent_before_settle")?.length ?? 0, 0);
+    await session.prompt("/insistent status");
+    const status = notices.at(-1)!;
+    if (reason === "branch changed") assert.doesNotMatch(status, /Last prompt|Proposed:/);
+    else {
+      assert.ok(status.includes(reason), status);
+      assert.match(status, /Proposed: 1 · resume observed: 0 .*not observed: 1/);
+    }
+    await session.prompt("Second");
+    await session.prompt("/insistent status");
+    assert.equal(prompts.length, 3);
+    assert.match(
+      notices.at(-1)!,
+      /Proposed: 1 · resume observed: 1 · reply observed: 1 · unconfirmed: 0 · not observed: 0/,
+    );
+  });
+}
+
+test("handlers snapshotted for an old run cannot affect the next delegation", async (t) => {
+  const { session, handlers, prompts, notices } = await setup(t, [
+    done(),
+    progress(),
+    done(),
+  ]);
+  const transport = session.agent.streamFunction;
+  let previous: ((...args: unknown[]) => Promise<unknown>) | undefined;
+  session.agent.streamFunction = async (...args) => {
+    if (!prompts.length) previous = handlers().get("agent_settled")?.[0];
+    else if (prompts.length === 1) {
+      assert.ok(previous);
+      await previous(
+        { type: "agent_settled", aborted: true },
+        session.extensionRunner.createContext(),
+      );
+    }
+    return transport(...args);
+  };
+  await session.prompt("/insistent on");
+  await session.prompt("First");
+  assert.equal(handlers().get("agent_settled")?.length ?? 0, 0);
+  await session.sendCustomMessage(delegation("Second"), { triggerTurn: true });
+  assert.equal(prompts.length, 3);
+  assert.equal(session.getLastAssistantText(), "Finished");
+  await session.prompt("/insistent status");
+  assert.match(
+    notices.at(-1)!,
+    /Last delegation: adaptive · 1\/10 continuations · settled/,
+  );
+  assert.equal(session.extensionRunner.hasHandlers("agent_before_settle"), false);
+});
+
+const strata = { provider: "strata-engine", id: "strata" };
+
+test("provider probe: a follow-up queued during settlement takes priority over a valid marker", async (t) => {
+  let queued = false;
+  const { session, branch, notices } = await setup(t, [], (pi) => {
+    pi.on("agent_before_settle", () => {
+      if (queued) return;
+      queued = true;
+      pi.sendUserMessage("New instructions", { deliverAs: "followUp" });
+    });
+  });
+  const requests = await chatTransport(
+    session,
+    (n, tag) => ({ content: n === 1 ? `Checking\n${tag}` : "Updated" }),
+    strata,
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("First");
+  assert.equal(queued, true);
+  assert.equal(requests.length, 2);
+  assert.match(JSON.stringify(requests[1]!.at(-1)), /New instructions/);
+  assert.doesNotMatch(
+    JSON.stringify(requests[1]),
+    /pi-insistent:continue|automated continuation/,
+  );
+  assert.equal(
+    branch().some((e) => e.type === "custom_message" && e.customType === CONTINUATION),
+    false,
+  );
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /steering or follow-up/);
+  assert.match(notices.at(-1)!, /Proposed: 0 · resume observed: 0/);
+  assert.equal(session.getLastAssistantText(), "Updated");
+});
+
+test("provider probe: a tool and a controlled compaction keep the Strata marker and the last available slot", async (t) => {
+  let pending = false;
+  let compacted = false;
+  const { session, branch, notices } = await setup(
+    t,
+    [],
+    (pi) => {
+      pi.on("turn_end", ({ entries }) => {
+        if (pending || compacted) return;
+        pending = true;
+        return {
+          entries: [
+            ...entries,
+            { type: "compaction", firstKeptEntryId: null, summary: "Saved state" },
+          ],
+        };
+      });
+      pi.on("turn_start", async () => {
+        if (!pending) return;
+        const compactionEntry = branch().findLast((e) => e.type === "compaction");
+        assert.ok(compactionEntry);
+        compacted = true;
+        pending = false;
+        await session.extensionRunner.emit({
+          type: "session_compact",
+          compactionEntry,
+          fromExtension: true,
+          reason: "threshold",
+          willRetry: false,
+        });
+      });
+    },
+    true,
+  );
+  const tags: string[] = [];
+  const requests = await chatTransport(
+    session,
+    (n, tag) => {
+      tags.push(tag);
+      if (n === 1) return { content: "", write: true };
+      return { content: n === 2 ? `Check\n${tag}` : "Verified" };
+    },
+    strata,
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("/insistent limit 1");
+  await session.prompt("Begin");
+  assert.ok(compacted && tags[0]);
+  assert.deepEqual(tags, [tags[0], tags[0], ""]);
+  assert.equal(requests.length, 3);
+  assert.match(JSON.stringify(requests[1]), /Saved state/);
+  assert.equal(JSON.stringify(requests[1]).match(/After compaction/g)?.length, 1);
+  assert.doesNotMatch(JSON.stringify(requests[1]), /probe_write/);
+  assert.match(JSON.stringify(requests[2]!.at(-1)), /remaining: 0/);
+  assert.equal(session.getLastAssistantText(), "Verified");
+  assert.doesNotMatch(JSON.stringify(branch()), /After compaction|<!--pi-insistent:/);
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /Proposed: 1 · resume observed: 1 · reply observed: 1/);
+  assert.match(notices.at(-1)!, /Reserved: 1\/1/);
+});
+
+test("provider probe: an assignment from agent_settled is deferred and gets a fresh window after a recap", async (t) => {
+  let first = true;
+  const { session, handlers, notices } = await setup(t, [], (pi) => {
+    pi.on("agent_settled", () => {
+      if (!first) return;
+      first = false;
+      pi.appendEntry("recap", { ready: true });
+      pi.sendMessage(delegation("Review"), { triggerTurn: true });
+    });
+  });
+  const tags: string[] = [];
+  const requests = await chatTransport(
+    session,
+    (n, tag) => {
+      tags.push(tag);
+      return { content: n === 2 ? `Check\n${tag}` : "Done" };
+    },
+    strata,
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("First");
+  await session.prompt("/insistent status");
+  assert.equal(requests.length, 3);
+  assert.ok(tags[0] && tags[1]);
+  assert.notEqual(tags[0], tags[1]);
+  assert.equal(tags[1], tags[2]);
+  assert.match(
+    notices.at(-1)!,
+    /Last delegation: adaptive · 1\/10 continuations · settled/,
+  );
+  for (const name of [
+    "message_start",
+    "message_end",
+    "agent_start",
+    "agent_settled",
+    "context_with_system",
+    "agent_before_settle",
+    "provider_stream_event",
+    "after_provider_response",
+  ])
+    assert.equal(handlers().get(name)?.length ?? 0, 0, name);
+});
+
+for (const timing of ["before_agent_start", "after tool", "retry"] as const) {
+  test(`provider probe: queued delegation during ${timing} disarms the original run`, async (t) => {
+    let sent = false;
+    let enqueue!: () => void;
+    const { session, notices, handlers } = await setup(
+      t,
+      [],
+      (pi) => {
+        enqueue = () => {
+          if (sent) return;
+          sent = true;
+          pi.sendMessage(delegation("Follow-up"), {
+            deliverAs: "followUp",
+            triggerTurn: true,
+          });
+        };
+        if (timing === "before_agent_start") pi.on("before_agent_start", enqueue);
+        if (timing === "after tool")
+          pi.on("message_end", ({ message }) => {
+            if (message.role === "toolResult") enqueue();
+          });
+      },
+      true,
+    );
+    if (timing === "retry") {
+      session.setAutoRetryEnabled(true);
+      session.subscribe((e) => {
+        if (e.type === "auto_retry_start") enqueue();
+      });
+    }
+    const tags: string[] = [];
+    const requests = await chatTransport(
+      session,
+      (n, tag) => {
+        tags.push(tag);
+        if (timing === "retry" && n === 1) return { content: "", status: 503 };
+        if (timing === "after tool" && n === 1)
+          return { content: `Write\n${tag}`, write: true };
+        return { content: "Ordinary reply" };
+      },
+      strata,
+    );
+    await session.prompt("/insistent on");
+    await session.sendCustomMessage(delegation("First"), { triggerTurn: true });
+    await session.prompt("/insistent status");
+    assert.ok(sent);
+    assert.ok(tags[0]);
+    assert.equal(tags.at(-1), "");
+    assert.equal(new Set(tags.filter(Boolean)).size, 1);
+    assert.doesNotMatch(
+      JSON.stringify(requests.at(-1)![0]),
+      /Pi Insistent|<!--pi-insistent:/,
+    );
+    assert.match(notices.at(-1)!, /0\/10 continuations · steering or follow-up/);
+    assert.equal(handlers().get("agent_before_settle")?.length ?? 0, 0);
+  });
+}
+
+test("provider probe: split Strata deltas reconstruct one record, ignore reasoning, and keep the original deadline on retry", async (t) => {
+  const { session, notices, branch } = await setup(t, []);
+  session.setAutoRetryEnabled(true);
+  const requests = await chatTransport(
+    session,
+    (n, tag) => {
+      if (n === 1)
+        return {
+          content: "",
+          id: "shared",
+          chunks: [
+            { delta: { role: "assistant", content: "One.\r" } },
+            { delta: { content: "\nTwo.\r\n\r\nThree.\r\n" + tag.slice(0, 7) } },
+            { delta: { content: tag.slice(7) + "</thi" } },
+            { delta: { content: "nk>" }, finish: "stop" },
+          ],
+        };
+      if (n === 2) return { content: "", status: 503 };
+      return {
+        content: "",
+        id: "shared",
+        chunks: [
+          { delta: { reasoning_content: `Do not use.\n${tag}` } },
+          { delta: { content: "Finished" }, finish: "stop" },
+        ],
+      };
+    },
+    strata,
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("Verify");
+  await session.prompt("/insistent status");
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2], requests[1]);
+  assert.equal(
+    requests[1]!.find((m) => m.role === "assistant")?.content,
+    "One.\nTwo.\nThree.",
+  );
+  assert.equal(session.getLastAssistantText(), "Finished");
+  assert.match(notices.at(-1)!, /Proposed: 1 · resume observed: 1 · reply observed: 1/);
+  assert.match(notices.at(-1)!, /1 detected · 1 accepted/);
+  assert.equal(
+    branch().filter((e) => e.type === "custom_message" && e.customType === CONTINUATION)
+      .length,
+    1,
+  );
+});
+
+test("provider probe: eight consecutive Strata deliveries isolate markers, reports and a user correction", async (t) => {
+  let task = 0;
+  let step = 0;
+  const { session, notices, handlers } = await setup(
+    t,
+    [],
+    (pi) => {
+      pi.on("message_end", ({ message }) => {
+        if (message.role === "assistant" && task === 7 && step === 1)
+          pi.sendUserMessage("Cancel", { deliverAs: "steer" });
+      });
+    },
+    true,
+  );
+  const seen = new Set<string>();
+  let old = "";
+  const requests = await chatTransport(
+    session,
+    (_, tag) => {
+      if (++step > 1) {
+        if (task === 7) assert.equal(tag, "");
+        return { content: "Done" };
+      }
+      if (task === 6) {
+        assert.equal(tag, "");
+        return { content: "Report" };
+      }
+      assert.ok(tag && !seen.has(tag));
+      seen.add(tag);
+      const previous = old;
+      old = tag;
+      if (task === 2) return { content: `Stale.\n${previous}` };
+      if (task === 3) return { content: "Broken.\n<!--pi-insistent:continue:bad-->" };
+      if (task === 4) return { content: `One.\nTwo.\nThree.\n${tag}` };
+      if (task === 5) return { content: `Write.\n${tag}`, write: true };
+      return { content: `Next.\n${tag}` };
+    },
+    strata,
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("/insistent limit 1");
+  for (task = 1; task <= 8; task++) {
+    step = 0;
+    const before = requests.length;
+    await session.sendCustomMessage(
+      delegation(task === 6 ? "done: reporting" : `Task ${task}`),
+      { triggerTurn: true },
+    );
+    await session.prompt("/insistent status");
+    const status = notices.at(-1)!;
+    assert.equal(requests.length - before, [2, 3, 6].includes(task) ? 1 : 2);
+    if (task === 6) {
+      assert.doesNotMatch(JSON.stringify(requests.at(-1)![0]), /Pi Insistent/);
+      assert.match(status, /Last trigger: no run/);
+      assert.doesNotMatch(status, /Markers:|Last delegation/);
+    } else {
+      const expected = Number([1, 4, 8].includes(task));
+      assert.ok(status.includes(`Last delegation: adaptive · ${expected}/1`), status);
+      assert.ok(
+        status.includes(`Proposed: ${expected} · resume observed: ${expected}`),
+        status,
+      );
+      if (task === 2) assert.match(status, /1 mismatched/);
+      if (task === 3) assert.match(status, /1 malformed/);
+      if (task === 5) assert.match(status, /tool call: 1/);
+      if (task === 7) assert.match(status, /steering or follow-up/);
+    }
+    assert.equal(handlers().get("provider_stream_event")?.length ?? 0, 0);
+    assert.equal(handlers().get("agent_before_settle")?.length ?? 0, 0);
+    session.sessionManager.appendCustomEntry("recap", { ready: true });
+  }
+  assert.equal(seen.size, 7);
+});
+
+for (const field of [
+  "strata_rejected_tool_calls",
+  "strata_unread_tool_markup",
+] as const) {
+  test(`provider probe: Strata Responses blocks a marker with ${field} on the completed response`, async (t) => {
+    const { session, branch, notices } = await setup(t, []);
+    const rejected = Number(field === "strata_rejected_tool_calls");
+    const extra = {
+      [field]: rejected ? [{ name: "private-name" }] : { reason: "cut_off", chars: 0 },
+    };
+    const requests = await responsesTransport(
+      session,
+      [{ marker: true, extra }, {}],
+      strata,
+    );
+    await session.prompt("/insistent on");
+    await session.prompt("Verify");
+    await session.prompt("/insistent status");
+    assert.equal(requests.length, 1);
+    assert.equal(session.getLastAssistantText(), "Report 1");
+    const status = notices.at(-1)!;
+    assert.match(status, /Adaptive profile: Responses/);
+    assert.match(status, /Proposed: 0/);
+    assert.match(status, /1 rejected \(Strata tool signal: 1\)/);
+    assert.ok(
+      status.includes(
+        `Strata: ${rejected} rejected calls · ${1 - rejected} unread markup (affected replies)`,
+      ),
+    );
+    assert.doesNotMatch(
+      JSON.stringify([branch(), status]),
+      /strata_rejected|strata_unread|private-name|cut_off|<!--pi-insistent:/,
+    );
+    const next = await responsesTransport(session, [{ marker: true }, {}], strata);
+    await session.prompt("New task");
+    await session.prompt("/insistent status");
+    assert.equal(next.length, 2);
+    assert.equal(session.getLastAssistantText(), "Report 2");
+    assert.match(notices.at(-1)!, /Proposed: 1 · resume observed: 1 · reply observed: 1/);
+    assert.match(notices.at(-1)!, /Strata: 0 rejected calls · 0 unread markup/);
+  });
+
+  for (const marked of [false, true]) {
+    test(`provider probe: final ${field}, ${marked ? "with" : "without"} marker`, async (t) => {
+      const { session, branch, notices } = await setup(t, []);
+      const detail =
+        field === "strata_rejected_tool_calls"
+          ? [
+              { name: "private-name", reason: "undeclared" },
+              { name: "other-private-name" },
+            ]
+          : { reason: "cut_off", chars: 123 };
+      const requests = await chatTransport(
+        session,
+        (n, tag) =>
+          n === 1
+            ? {
+                content: "",
+                chunks: [
+                  {
+                    delta: {
+                      role: "assistant",
+                      content: marked ? `Check\n${tag}` : "Check",
+                    },
+                  },
+                  { delta: {}, finish: "stop", extra: { [field]: detail } },
+                ],
+              }
+            : { content: "Unexpected" },
+        strata,
+      );
+      await session.prompt("/insistent on");
+      await session.prompt("Verify");
+      await session.prompt("/insistent status");
+      assert.equal(requests.length, 1);
+      const status = notices.at(-1)!;
+      const rejected = Number(field === "strata_rejected_tool_calls");
+      assert.ok(
+        status.includes(
+          `Strata: ${rejected} rejected calls · ${1 - rejected} unread markup (affected replies)`,
+        ),
+        status,
+      );
+      assert.match(status, /Proposed: 0/);
+      if (marked)
+        assert.match(
+          status,
+          /1 detected · 0 accepted · 1 rejected \(Strata tool signal: 1\)/,
+        );
+      assert.equal(session.getLastAssistantText(), "Check");
+      assert.doesNotMatch(
+        JSON.stringify([branch(), status]),
+        /strata_rejected|strata_unread|private-name|cut_off|<!--pi-insistent:/,
+      );
+    });
+  }
+}
+
+test("provider probe: Strata Responses warnings require the exact target and an ID, and only veto fallback markers", async (t) => {
+  const { session, notices } = await setup(t, []);
+  await session.prompt("/insistent on");
+  const extra = { strata_unread_tool_markup: { reason: "cut_off", chars: 0 } };
+  for (const [target, fields, signal] of [
+    [{ ...strata, provider: "other" }, {}, "marker"],
+    [{ ...strata, id: "other" }, {}, "marker"],
+    [strata, { noId: true }, "marker"],
+    [strata, { end_turn: false }, "endTurn"],
+    [strata, { phase: "commentary" }, "commentary"],
+  ] as const) {
+    const requests = await responsesTransport(
+      session,
+      [{ marker: true, extra, ...fields }, {}],
+      target,
+    );
+    await session.prompt("Check");
+    await session.prompt("/insistent status");
+    const status = notices.at(-1)!;
+    assert.equal(requests.length, 2);
+    assert.ok(status.includes(`${signal} 1`), status);
+    if (target !== strata) assert.doesNotMatch(status, /Strata:/);
+    else if ("noId" in fields) assert.doesNotMatch(status, /1 unread markup/);
+    else assert.match(status, /1 unread markup/);
+  }
+});
+
+test("provider probe: multiple Responses text items never combine into one marker record", async (t) => {
+  const { session, notices } = await setup(t, []);
+  const requests = await responsesTransport(session, [{ splitMarker: true }]);
+  await session.prompt("/insistent on");
+  await session.prompt("Verify");
+  await session.prompt("/insistent status");
+  assert.equal(requests.length, 1);
+  assert.match(notices.at(-1)!, /multiple text blocks: 1/);
+  assert.match(session.getLastAssistantText()!, /<!--pi-insistent:/);
+});
+
+test("provider probe: a broken tool delta and a suffix never authorize an Insistent retry", async (t) => {
+  const { session, branch, notices } = await setup(t, []);
+  let cut = false;
+  const requests = await chatTransport(
+    session,
+    (n, tag) => {
+      if (n === 1)
+        return {
+          content: "",
+          chunks: [
+            { delta: { content: "Check\r\n" + tag } },
+            { delta: { content: "unexpected" }, finish: "stop" },
+          ],
+        };
+      if (!cut) {
+        cut = true;
+        return {
+          content: "",
+          chunks: [
+            { delta: { content: "Check\n" + tag } },
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "cut",
+                    type: "function",
+                    function: { name: "unavailable", arguments: '{"key":' },
+                  },
+                ],
+              },
+              finish: "length",
+            },
+          ],
+        };
+      }
+      return { content: "Done" };
+    },
+    strata,
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("First");
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /suffix: 1/);
+  assert.equal(requests.length, 1);
+  await session.prompt("Second");
+  await session.prompt("/insistent status");
+  assert.match(notices.at(-1)!, /Proposed: 0/);
+  assert.equal(
+    branch().some((e) => e.type === "custom_message" && e.customType === CONTINUATION),
+    false,
+  );
+});
+
+test("provider probe: earlier handlers cannot discard a Strata stream ID to authorize a marker", async (t) => {
+  const { session, notices } = await setup(t, [], (pi) => {
+    pi.on("message_end", ({ message }) => {
+      if (message.role !== "assistant" || !message.responseId) return;
+      const copy = { ...message };
+      delete copy.responseId;
+      return { message: copy };
+    });
+  });
+  const requests = await chatTransport(
+    session,
+    (n, tag) => ({
+      content: n === 1 ? `Working\n${tag}` : "Unexpected",
+    }),
+    strata,
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("Verify");
+  await session.prompt("/insistent status");
+  assert.equal(requests.length, 1);
+  assert.equal(session.getLastAssistantText(), "Working");
+  assert.match(notices.at(-1)!, /1 uncorrelated/);
+});
+
+test("provider probe: Strata diagnostics accumulate once per reply and a foreign chunk cannot erase a veto", async (t) => {
+  const { session, notices } = await setup(t, []);
+  const calls = { strata_rejected_tool_calls: [{ name: "unavailable" }] };
+  const markup = { strata_unread_tool_markup: { reason: "cut_off" } };
+  const requests = await chatTransport(
+    session,
+    (n, tag) =>
+      n === 1
+        ? {
+            content: "",
+            chunks: [
+              { delta: { content: `Checking\n${tag}` } },
+              { delta: {}, finish: "stop", extra: calls },
+              { delta: {}, finish: "stop", extra: calls },
+              { delta: {}, finish: "stop", extra: markup },
+              { delta: {}, finish: "stop", id: "another", extra: calls },
+            ],
+          }
+        : { content: "Unexpected" },
+    strata,
+  );
+  await session.prompt("/insistent on");
+  await session.prompt("Verify");
+  await session.prompt("/insistent status");
+  const status = notices.at(-1)!;
+  assert.equal(requests.length, 1);
+  assert.equal(session.getLastAssistantText(), "Checking");
+  assert.match(status, /Strata: 1 rejected calls · 1 unread markup/);
+  assert.match(status, /Strata tool signal: 1/);
+  assert.match(status, /1 uncorrelated/);
+  assert.doesNotMatch(status, /unavailable|cut_off|another/);
+});
+
+for (const kind of [
+  "foreign ID",
+  "non-final",
+  "other chat",
+  "reused ID",
+  "no ID",
+] as const) {
+  test(`provider probe: Strata diagnostics stay local to the final correlated chunk — ${kind}`, async (t) => {
+    const { session, notices } = await setup(t, []);
+    const extra = { strata_unread_tool_markup: { reason: "cut_off", chars: 0 } };
+    const requests = await chatTransport(
+      session,
+      (n, tag) => {
+        if (kind === "no ID")
+          return { content: n === 1 ? `Next\n${tag}` : "Done", id: null };
+        if (kind === "reused ID" && n === 1)
+          return {
+            content: "",
+            id: "same",
+            chunks: [{ delta: { content: "Plain" }, finish: "stop", extra }],
+          };
+        if (n > (kind === "reused ID" ? 2 : 1)) return { content: "Done" };
+        return {
+          content: "",
+          id: "same",
+          chunks: [
+            {
+              delta: { content: `Next\n${tag}` },
+              extra: kind === "non-final" ? extra : undefined,
+            },
+            {
+              delta: {},
+              finish: "stop",
+              id: kind === "foreign ID" ? "foreign" : "same",
+              extra: kind === "other chat" || kind === "foreign ID" ? extra : undefined,
+            },
+          ],
+        };
+      },
+      kind === "other chat" ? { ...strata, provider: "local" } : strata,
+    );
+    await session.prompt("/insistent on");
+    if (kind === "reused ID") await session.prompt("Before");
+    await session.prompt("Check");
+    await session.prompt("/insistent status");
+    assert.equal(requests.length, kind === "reused ID" ? 3 : 2);
+    assert.match(notices.at(-1)!, /Proposed: 1 · resume observed: 1/);
+    if (kind === "other chat") assert.doesNotMatch(notices.at(-1)!, /Strata:/);
+    else assert.match(notices.at(-1)!, /Strata: 0 rejected calls · 0 unread markup/);
+  });
+}

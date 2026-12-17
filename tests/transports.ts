@@ -33,7 +33,21 @@ type ChatMessage = {
 
 export async function chatTransport(
   session: AgentSession,
-  script: (request: number, tag: string) => { content: string; write?: boolean },
+  script: (
+    request: number,
+    tag: string,
+  ) => {
+    content: string;
+    write?: boolean;
+    id?: string | null;
+    chunks?: {
+      delta: Record<string, unknown>;
+      id?: string;
+      extra?: Record<string, unknown>;
+      finish?: string;
+    }[];
+    status?: number;
+  },
   target = { provider: fixture.provider, id: fixture.id },
 ) {
   const model: Model<"openai-completions"> = {
@@ -53,7 +67,28 @@ export async function chatTransport(
         requests.push(messages);
         const tag =
           messages[0].content.match(/<!--pi-insistent:continue:[a-f0-9]+-->/)?.[0] ?? "";
-        const { content, write } = script(requests.length, tag);
+        const {
+          content,
+          write,
+          id = `chatcmpl_${requests.length}`,
+          chunks,
+          status,
+        } = script(requests.length, tag);
+        if (status)
+          return Response.json(
+            { error: { message: "Temporarily unavailable" } },
+            { status },
+          );
+        if (chunks)
+          return sse(
+            chunks.map(({ id: chunkId, delta, extra, finish }) => ({
+              object: "chat.completion.chunk",
+              model: model.id,
+              id: chunkId ?? id,
+              choices: [{ index: 0, delta, finish_reason: finish ?? null }],
+              ...extra,
+            })),
+          );
         const tool_calls = write
           ? [
               {
@@ -69,7 +104,7 @@ export async function chatTransport(
           : undefined;
         return sse([
           {
-            id: `chatcmpl_${requests.length}`,
+            id: id ?? undefined,
             object: "chat.completion.chunk",
             model: model.id,
             choices: [
@@ -89,10 +124,22 @@ export async function chatTransport(
 interface ResponseTurn {
   phase?: "commentary" | "final_answer";
   end_turn?: boolean;
+  splitMarker?: boolean;
+  noId?: boolean;
+  marker?: boolean;
+  extra?: Record<string, unknown>;
 }
 
-export async function responsesTransport(session: AgentSession, turns: ResponseTurn[]) {
-  const model: Model<"openai-responses"> = { ...fixture, api: "openai-responses" };
+export async function responsesTransport(
+  session: AgentSession,
+  turns: ResponseTurn[],
+  target = { provider: fixture.provider, id: fixture.id },
+) {
+  const model: Model<"openai-responses"> = {
+    ...fixture,
+    ...target,
+    api: "openai-responses",
+  };
   await session.setModel(model);
   const requests: unknown[] = [];
   session.agent.streamFunction = (_, context, options) =>
@@ -103,25 +150,48 @@ export async function responsesTransport(session: AgentSession, turns: ResponseT
       fetch: async (_url, init) => {
         requests.push(JSON.parse(init!.body as string));
         const id = requests.length;
-        const { phase, end_turn } = turns[id - 1] ?? {};
+        const { phase, end_turn, splitMarker, noId, marker, extra } = turns[id - 1] ?? {};
+        const responseId = noId ? undefined : `resp_${id}`;
+        const tag = JSON.stringify(requests.at(-1)).match(
+          /<!--pi-insistent:continue:[a-f0-9]+-->/,
+        )?.[0];
+        if ((splitMarker || marker) && !tag) throw new Error("Missing marker");
         const item = {
           type: "message",
           role: "assistant",
           id: `msg_${id}`,
           phase,
           status: "completed",
-          content: [{ type: "output_text", text: `Report ${id}` }],
+          content: [
+            {
+              type: "output_text",
+              text: marker ? `Report ${id}\n${tag}` : `Report ${id}`,
+            },
+          ],
         };
+        const output = [item];
+        if (splitMarker) {
+          output.push({
+            ...item,
+            id: "msg_extra",
+            content: [{ type: "output_text", text: tag! }],
+          });
+        }
         return sse([
-          {
-            type: "response.output_item.added",
-            output_index: 0,
-            item: { ...item, content: [] },
-          },
-          { type: "response.output_item.done", output_index: 0, item },
+          ...(noId
+            ? [{ type: "response.created", response: { status: "in_progress" } }]
+            : []),
+          ...output.flatMap((part, output_index) => [
+            {
+              type: "response.output_item.added",
+              output_index,
+              item: { ...part, content: [] },
+            },
+            { type: "response.output_item.done", output_index, item: part },
+          ]),
           {
             type: "response.completed",
-            response: { id: `resp_${id}`, status: "completed", output: [item], end_turn },
+            response: { id: responseId, status: "completed", output, end_turn, ...extra },
           },
         ]);
       },

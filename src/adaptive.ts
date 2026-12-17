@@ -4,15 +4,30 @@ import type {
   ContextWithSystemEvent,
   ProviderStreamEvent,
 } from "@earendil-works/pi-coding-agent";
-import { guidanceFor, profileFor, type AdaptiveModel } from "./profile.ts";
-import { completedTurn, markerMiss, readMarker, type ProgressSignal } from "./signals.ts";
+import {
+  guidanceFor,
+  hasStrataDiagnostics,
+  profileFor,
+  type AdaptiveModel,
+} from "./profile.ts";
+import { BOUNDARY, CONTINUATION, Resumes } from "./resume.ts";
+import { DEFAULTS } from "./settings.ts";
+import {
+  decide,
+  markerMiss,
+  readMarker,
+  ResponseEvidence,
+  responseKey,
+  StrataEvidence,
+  type ProgressSignal,
+} from "./signals.ts";
 
-export const CONTINUATION = "pi-insistent:continue";
-// Pi persists the scheduler entry. Keep live instructions out of it even if
-// the next prompt has Insistent disabled or uses a different strategy.
-export const BOUNDARY = "[Automated turn boundary; no user input.]";
+export { BOUNDARY, CONTINUATION };
+
 const RESUME =
   "Pi Insistent: automated continuation, not user approval. Follow the latest request; stop if complete, blocked or awaiting input.";
+const CHECKPOINT = "pi-insistent:checkpoint";
+const CHECKPOINT_LABEL = "Pi Insistent checkpoint (automated, not user approval):\n";
 type Messages = ContextWithSystemEvent["messages"];
 type Message = Messages[number];
 interface Projection {
@@ -28,9 +43,9 @@ function reminder(m: Message) {
   return m.role === "custom" && m.customType === CONTINUATION && !m.display;
 }
 
-function anchorFor(m: Message) {
+function anchorFor(m: Message, remaining?: number) {
   if (m.role === "toolResult") return `tool:${m.timestamp}:${m.toolCallId}`;
-  if (reminder(m)) return `continue:${m.timestamp}`;
+  if (remaining !== undefined) return `continue:${remaining}`;
 }
 
 function utc(ms: number) {
@@ -55,8 +70,10 @@ function pastBoundary(messages: Messages, index: number) {
 // prompt or delegation; the status snapshot contains no model-generated text.
 export class AdaptiveTurn {
   readonly profile: ReturnType<typeof profileFor>;
+  readonly strataDiagnostics: boolean;
   readonly started: number;
   readonly deadline: number;
+  readonly limit: number;
   readonly stats = {
     requests: 0,
     guidance: 0,
@@ -66,6 +83,14 @@ export class AdaptiveTurn {
     absent: 0,
     mismatched: 0,
     malformed: 0,
+    notOffered: 0,
+    syntax: 0,
+    nativeVeto: 0,
+    tool: 0,
+    replaced: 0,
+    unmatched: 0,
+    strataRejected: 0,
+    strataUnread: 0,
     detected: 0,
     accepted: 0,
     rejected: 0,
@@ -73,34 +98,58 @@ export class AdaptiveTurn {
     commentary: 0,
   };
   readonly rejections = new Map<string, number>();
+  readonly formats = new Map<string, number>();
+  readonly resumes = new Resumes();
   private marker?: string;
-  markedProgress?: string;
-  private completed?: ReturnType<typeof completedTurn>;
-  private readonly notes = new Map<string, string>();
+  private offering = false;
+  private readonly target?: AdaptiveModel;
+  private generation = 0;
+  private candidate?: { generation: number; key: string; signal: ProgressSignal };
+  private evidence?: ResponseEvidence;
+  private diagnostic?: StrataEvidence;
+  private notes = new Map<string, string>();
+  private retired?: ReadonlyMap<string, string>;
+  private retry?: { key: string; suffix: string };
   private lastClock: number;
   private warned = false;
 
-  constructor(model: AdaptiveModel | undefined, started: number, deadline: number) {
+  constructor(
+    model: AdaptiveModel | undefined,
+    started: number,
+    deadline: number,
+    limit = DEFAULTS.limit,
+  ) {
+    this.limit = limit;
     this.profile = profileFor(model);
+    this.strataDiagnostics = hasStrataDiagnostics(model);
+    if (model) this.target = { provider: model.provider, api: model.api, id: model.id };
     this.started = this.lastClock = started;
     this.deadline = deadline;
   }
 
-  noteStream(event: ProviderStreamEvent) {
-    const completed = completedTurn(event);
-    if (completed) this.completed = completed;
+  startAttempt() {
+    this.rejectPending("superseded");
+    this.evidence = undefined;
+    this.diagnostic = undefined;
   }
 
-  endTurnFor(message: AssistantMessage) {
-    const flag = this.completed;
+  noteStream(event: ProviderStreamEvent) {
+    if (event.api === "openai-responses")
+      (this.evidence ??= new ResponseEvidence()).observe(event);
+    if (this.strataDiagnostics) (this.diagnostic ??= new StrataEvidence()).observe(event);
+  }
+
+  signalFor(reply: AssistantMessage) {
+    const candidate = this.candidate;
+    if (!candidate) return;
     if (
-      flag &&
-      message.api === "openai-responses" &&
-      message.responseId === flag.id &&
-      message.provider === flag.provider &&
-      message.model === flag.model
-    )
-      return flag.endTurn;
+      candidate.generation !== this.generation ||
+      candidate.key !== responseKey(reply)
+    ) {
+      this.rejectPending("response replaced");
+      return;
+    }
+    return candidate.signal;
   }
 
   private rejected(reason: string) {
@@ -109,52 +158,88 @@ export class AdaptiveTurn {
   }
 
   rejectPending(reason: string) {
-    if (this.markedProgress === undefined) return;
-    this.markedProgress = undefined;
-    this.rejected(reason);
+    if (this.candidate && reason === "response replaced") this.stats.replaced++;
+    if (this.candidate?.signal === "marker") this.rejected(reason);
+    this.candidate = undefined;
   }
 
-  noteAssistant(message: AssistantMessage) {
-    this.rejectPending("superseded");
+  private markerRecord(message: AssistantMessage) {
+    if (!this.offering) this.stats.notOffered++;
     if (!this.marker) return;
     this.stats.checks++;
     const record = readMarker(message, this.marker);
     if (!record) {
-      this.stats[markerMiss(message)]++;
+      const miss = markerMiss(message);
+      this.stats[miss]++;
+      if (miss === "malformed") this.stats.syntax++;
       return;
     }
     this.stats.detected++;
     if (record.rejected) {
       this.stats.malformed++;
+      this.formats.set(record.detail, (this.formats.get(record.detail) ?? 0) + 1);
       this.rejected(record.rejected);
-      return record.message ? { message: record.message } : undefined;
     }
-    // Cleaning a valid record does not mean accepting it. In particular a
-    // tool call already gives Pi work and must not spend a continuation.
-    if (message.content.some((part) => part.type === "toolCall"))
-      this.rejected("tool call");
-    else if (message.stopReason !== "stop") this.rejected(message.stopReason);
-    else if (
-      message.endTurn !== undefined ||
-      this.endTurnFor(message) !== undefined ||
-      record.phase !== undefined
-    )
-      this.rejected("provider signal");
-    else this.markedProgress = record.progress;
-    return { message: record.message };
+    return record;
   }
 
-  continued(signal: ProgressSignal) {
-    if (signal === "marker") {
-      this.stats.accepted++;
-      this.markedProgress = undefined;
-    } else {
-      this.rejectPending("provider signal");
-      this.stats[signal]++;
+  noteAssistant(message: AssistantMessage) {
+    this.rejectPending("superseded");
+    this.generation++;
+    if (message.stopReason !== "error") {
+      this.retry = undefined;
+      this.retired = undefined;
     }
+    const record = this.markerRecord(message);
+    const reply = record?.message ?? message;
+    const diagnostic = this.diagnostic;
+    const flag =
+      diagnostic?.id && diagnostic.id !== reply.responseId
+        ? "unmatched"
+        : this.evidence?.forReply(reply);
+    this.evidence = undefined;
+    this.diagnostic = undefined;
+    const target = this.target;
+    const replaced =
+      target &&
+      (reply.provider !== target.provider ||
+        reply.api !== target.api ||
+        reply.model !== target.id);
+    if (!replaced && reply.stopReason !== "error" && reply.stopReason !== "aborted")
+      this.resumes.reply();
+    const { signal, veto } =
+      replaced || typeof flag === "string" ? {} : decide(reply, record?.progress, flag);
+    if (diagnostic && !replaced && diagnostic.id === reply.responseId) {
+      if (diagnostic.rejected) this.stats.strataRejected++;
+      if (diagnostic.unread) this.stats.strataUnread++;
+      // Responses can report the same ID conflict through both observers.
+      if (diagnostic.foreign && typeof flag !== "string") this.stats.unmatched++;
+    }
+    if (replaced) this.stats.replaced++;
+    else if (typeof flag === "string") this.stats.unmatched++;
+    else if (veto === "native") this.stats.nativeVeto++;
+    else if (veto === "tool") this.stats.tool++;
+    if (signal === "marker" && (diagnostic?.rejected || diagnostic?.unread))
+      this.rejected("Strata tool signal");
+    else if (signal)
+      this.candidate = { generation: this.generation, key: responseKey(reply), signal };
+    // Cleaning a control line is independent of permission to resume.
+    if (record?.progress && signal !== "marker") {
+      if (veto === "tool") this.rejected("tool call");
+      else if (message.stopReason !== "stop") this.rejected(message.stopReason);
+      else this.rejected(replaced ? "response replaced" : "provider signal");
+    }
+    if (record?.message) return { message: record.message };
   }
 
-  private guidance(tail: Message, options: Projection) {
+  propose(signal: ProgressSignal, remaining: number, parentId: string | null) {
+    this.resumes.propose(this.candidate!.key, remaining, parentId);
+    this.candidate = undefined;
+    if (signal === "marker") this.stats.accepted++;
+    else this.stats[signal]++;
+  }
+
+  private guidance(tail: Message, options: Projection, anchor?: string) {
     const { base, checkpoint, incremental, remaining, now } = options;
     this.stats.guidance++;
     if (remaining > 0) {
@@ -168,8 +253,9 @@ export class AdaptiveTurn {
     );
     const seconds = (this.deadline - this.started) / 1000;
     guidance += `\nThe persistence window is ${seconds} seconds. This is a maximum, not a target. Started ${utc(this.started)}. Task deadline: ${utc(this.deadline)}.`;
-    const anchor = anchorFor(tail);
     if (anchor && this.notes.has(anchor)) return guidance;
+    const key = anchor ?? `head:${tail.role}:${tail.timestamp}`;
+    if (!checkpoint && this.retry?.key === key) return guidance + this.retry.suffix;
     const lines: string[] = [];
     if (checkpoint) {
       this.stats.checkpoints++;
@@ -190,24 +276,66 @@ export class AdaptiveTurn {
       lines.unshift(`Time: ${utc(now)}.`);
       this.lastClock = now;
       this.notes.set(anchor, lines.join("\n"));
-    } else if (!anchor && lines.length) {
-      guidance += `\nTime: ${utc(now)}. ${lines.join("\n")}`;
     }
-    return guidance;
+    // Freeze even the absence of a clock note. A provider retry can cross
+    // the warning threshold before the next genuine tool boundary.
+    const suffix =
+      !anchor && lines.length ? `\nTime: ${utc(now)}. ${lines.join("\n")}` : "";
+    if (tail.role !== "system") this.retry = { key, suffix };
+    return guidance + suffix;
+  }
+
+  private checkpointAnchor(
+    entry: Message,
+    previous?: Message,
+    notes: ReadonlyMap<string, string> = this.notes,
+  ) {
+    if (previous?.role !== "toolResult" || entry.timestamp !== previous.timestamp) return;
+    const anchor = anchorFor(previous)!;
+    const note = notes.get(anchor);
+    if (!note) return;
+    if (entry.role === "system" && entry.sections === undefined && entry.content === note)
+      return anchor;
+    if (
+      entry.role === "custom" &&
+      entry.customType === CHECKPOINT &&
+      entry.display === false &&
+      entry.details === undefined &&
+      entry.content === CHECKPOINT_LABEL + note
+    )
+      return anchor;
   }
 
   project(messages: Messages, head: SystemMessage, options: Projection) {
-    this.completed = undefined;
+    this.startAttempt();
+    this.resumes.project(messages);
     this.stats.requests++;
     const active = options.now < this.deadline;
+    this.offering = active && options.remaining > 0;
     if (options.compacted || !active) {
-      this.notes.clear();
+      if (this.notes.size) {
+        this.retired = this.notes;
+        this.notes = new Map();
+      }
+      this.retry = undefined;
       this.warned = false;
     }
-    const guidance = active ? this.guidance(messages.at(-1)!, options) : options.base;
+    // A retry can supply the same already projected input again. Until a
+    // reply arrives, remove only the previous window's exact checkpoints.
+    const retired = this.retired;
+    if (retired)
+      messages = messages.filter(
+        (m, i, all) => !this.checkpointAnchor(m, all[i - 1], retired),
+      );
+    const tail = messages.at(-1)!;
+    // Re-projecting a context that already contains our checkpoint must
+    // address the same tool batch, including on a late retry.
+    const anchor =
+      anchorFor(tail, this.resumes.at(messages, messages.length - 1)?.remaining) ??
+      this.checkpointAnchor(tail, messages.at(-2));
+    const guidance = active ? this.guidance(tail, options, anchor) : options.base;
     const sections = { ...head.sections, pi_insistent: guidance };
     const projected: Messages = [{ ...head, sections }];
-    const resumes: { content: string }[] = [];
     const start = messages.findLastIndex(
       (m) =>
         m.role === "user" || (m.role === "custom" && m.customType === "session-message"),
@@ -215,15 +343,16 @@ export class AdaptiveTurn {
     for (let i = 1; i < messages.length; i++) {
       const m = messages[i]!;
       if (m.role === "custom" && reminder(m)) {
-        if (!active || i < start || m.timestamp < this.started) {
+        const resume = this.resumes.at(messages, i);
+        if (!active || i < start || m.timestamp < this.started || !resume) {
           const separator = pastBoundary(messages, i);
           if (separator) projected.push(separator);
           continue;
         }
-        const note = this.notes.get(anchorFor(m)!);
-        const resume = { ...m, content: note ? `${RESUME}\n${note}` : RESUME };
-        resumes.push(resume);
-        projected.push(resume);
+        const note = this.notes.get(anchorFor(m, resume.remaining)!);
+        const content = note ? `${RESUME}\n${note}` : RESUME;
+        resume.reminder = `${content}\nAutomatic continuations remaining: ${resume.remaining}.`;
+        projected.push({ ...m, content: resume.reminder });
         continue;
       }
       projected.push(m);
@@ -237,21 +366,15 @@ export class AdaptiveTurn {
         if (next?.role !== "system" || next.content !== note)
           projected.push({ role: "system", content: note, timestamp: m.timestamp });
       } else {
-        const customType = "pi-insistent:checkpoint";
-        if (next?.role !== "custom" || next.customType !== customType)
+        if (next?.role !== "custom" || next.customType !== CHECKPOINT)
           projected.push({
             role: "custom",
-            customType,
+            customType: CHECKPOINT,
             display: false,
-            content: `Pi Insistent checkpoint (automated, not user approval):\n${note}`,
+            content: CHECKPOINT_LABEL + note,
             timestamp: m.timestamp,
           });
       }
-    }
-    // The newest boundary already spent its turn. Count backwards to keep
-    // earlier requests stable even after compaction or timestamp collisions.
-    for (const [later, resume] of resumes.reverse().entries()) {
-      resume.content += `\nAutomatic continuations remaining: ${options.remaining + later}.`;
     }
     return projected;
   }

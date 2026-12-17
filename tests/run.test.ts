@@ -8,8 +8,14 @@ import { answer, boundary, catalog, model } from "./fixtures.ts";
 
 function begin() {
   const run = new Run({ ...DEFAULTS, mode: "on" }, undefined, 0);
-  run.lastAssistant = 123;
+  run.noteAssistant(answer("Checking", { endTurn: false }));
   return run;
+}
+
+function update(run: Run, text: string, now: number) {
+  const reply = answer(text, { endTurn: false });
+  run.noteAssistant(reply);
+  return run.continuation(boundary(reply), now);
 }
 
 function signed(phase: string) {
@@ -66,19 +72,22 @@ test("Persistent follows the response flag, not the phase of a single message", 
 });
 
 test("never reopen failed, cancelled, queued or superseded work", () => {
-  const run = begin();
   for (const outcome of ["aborted", "error"] as const) {
+    const run = begin();
     assert.equal(run.continuation({ ...boundary(), outcome }, 1), undefined);
+    assert.equal(run.continuation(boundary(), 1), undefined);
+    assert.equal(run.used, 0);
   }
-  assert.equal(run.continuation({ ...boundary(), continue: true }, 1), undefined);
+  assert.equal(begin().continuation({ ...boundary(), continue: true }, 1), undefined);
   const event = boundary();
   const steering = { role: "user" as const, content: "Stop", timestamp: 124 };
   event.context.pendingMessages.push(steering);
-  assert.equal(run.continuation(event, 1), undefined);
+  assert.equal(begin().continuation(event, 1), undefined);
   event.context.pendingMessages = [];
   event.context.contextMessages.push(steering);
-  assert.equal(run.continuation(event, 1), undefined);
-  run.lastAssistant = 999;
+  assert.equal(begin().continuation(event, 1), undefined);
+  const run = begin();
+  run.noteAssistant(answer("Checking", { timestamp: 999, endTurn: false }));
   assert.equal(run.continuation(boundary(), 1), undefined);
   assert.equal(run.used, 0);
 });
@@ -87,23 +96,20 @@ test("the guard catches cycles without counting tool turns against the limit", (
   const run = begin();
   const event = boundary();
   assert.ok(run.continuation(event, 1)?.content);
-  assert.ok(
-    run.continuation(boundary(answer("Different", { endTurn: false })), 2)?.content,
-  );
+  assert.ok(update(run, "Different", 2)?.content);
   run.noteTool("bash", true);
-  assert.match(run.continuation(event, 3)!.stopped!, /repeated/);
+  assert.match(update(run, "Checking", 3)!.stopped!, /repeated/);
   run.noteTool("read", false);
-  assert.ok(run.continuation(event, 4)?.content);
+  assert.ok(update(run, "Checking", 4)?.content);
   assert.equal(run.used, 3);
 });
 
 test("the default allows ten automatic continuations and stops the eleventh", () => {
   const run = begin();
   for (let i = 0; i < 10; i++) {
-    const event = boundary(answer(`Update ${i}`, { endTurn: false }));
-    assert.ok(run.continuation(event, i)?.content);
+    assert.ok(update(run, `Update ${i}`, i)?.content);
   }
-  assert.match(run.continuation(boundary(), 10)!.stopped!, /limit/);
+  assert.match(update(run, "Checking", 10)!.stopped!, /limit/);
   assert.equal(run.used, 10);
 });
 
@@ -131,7 +137,7 @@ test("adaptive guidance reacts to changes, errors, long tool sequences and compa
   assert.equal(run.used, 0);
   assert.equal(run.deadline, PORTABLE_SECONDS * 1000);
   assert.match(instructions(run.deadline), /window has ended/);
-  assert.match(run.continuation(boundary(), run.deadline)!.stopped!, /time budget/);
+  assert.match(update(run, "Checking", run.deadline)!.stopped!, /time budget/);
 });
 
 test("incremental models keep a stable request prefix across file checks; compaction drops stale notes", () => {

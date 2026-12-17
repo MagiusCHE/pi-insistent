@@ -22,6 +22,33 @@ const reminder = (content: string, timestamp: number) => ({
   timestamp,
 });
 
+function nextCycle(
+  run: Run,
+  content: string,
+  timestamp: number,
+  parentId: string | null = null,
+) {
+  run.adaptive!.resumes.startCycle({
+    type: "custom_message",
+    id: "next",
+    parentId,
+    timestamp: new Date(timestamp).toISOString(),
+    customType: CONTINUATION,
+    content,
+    display: false,
+  });
+  return reminder(content, timestamp);
+}
+
+test("neutral entries without an observed proposal never inject active instructions", () => {
+  const run = new Run(on, undefined, 0);
+  const unrelated = reminder("[Automated turn boundary; no user input.]", 100);
+  const history = [head, prompt, answer("Earlier"), unrelated, answer("Latest")];
+  const result = run.project(history, false, 1_000);
+  assert.deepEqual(result[3], unrelated);
+  assert.doesNotMatch(JSON.stringify(result), /automated continuation|remaining: 3/);
+});
+
 for (const incremental of [false, true]) {
   const kind = incremental ? "incremental" : "flat";
   test(`${kind}: UTC deadline, clock cadence and final warning use only existing requests`, () => {
@@ -68,7 +95,7 @@ for (const incremental of [false, true]) {
       const entry = run.continuation(boundary(reply), 100)!;
       assert.ok(entry.content);
       assert.doesNotMatch(entry.content, /remaining|Time:/);
-      return reminder(entry.content, 100);
+      return nextCycle(run, entry.content, 100);
     }
     const one = [head, prompt, first, schedule(first)];
     const original = run.project(one, incremental, 100);
@@ -85,6 +112,8 @@ for (const incremental of [false, true]) {
       /Automatic continuations remaining: 1\./,
     );
     assert.deepEqual(run.project(two, incremental, 3_000), projected);
+    assert.equal(run.adaptive!.resumes.observed, 2);
+    assert.equal(run.adaptive!.resumes.replies, 1);
     assert.doesNotMatch(JSON.stringify(two), /continuations remaining/);
     run.compacted = true;
     const compacted = run.project(
@@ -95,6 +124,8 @@ for (const incremental of [false, true]) {
     const note = JSON.stringify(compacted.at(-1));
     assert.match(note, /After compaction/);
     assert.match(note, /Automatic continuations remaining: 1\./);
+    assert.equal(run.adaptive!.resumes.observed, 2);
+    assert.equal(run.used, 2);
     assert.doesNotMatch(
       JSON.stringify(run.project(two, incremental, run.deadline)),
       /continuations remaining/,
@@ -110,7 +141,7 @@ for (const incremental of [false, true]) {
     run.noteAssistant(reply);
     const entry = run.continuation(boundary(reply), 1_500)!;
     assert.ok(entry.content);
-    const history = [...batch, reply, reminder(entry.content, 2_000)];
+    const history = [...batch, reply, nextCycle(run, entry.content, 2_000)];
     const first = run.project(history, incremental, 2_000);
     assert.match(JSON.stringify(first.at(-1)), /00:00:02 UTC.*remaining: 2\./);
     assert.deepEqual(run.project(first, incremental, 5_000), first);
@@ -141,6 +172,7 @@ for (const incremental of [false, true]) {
     // Crossing the warning threshold on a retry must not rewrite a cached note
     // or suppress the warning on the next new boundary.
     assert.deepEqual(run.project(batch, incremental, 110_000), check);
+    assert.deepEqual(run.project(check, incremental, 110_000), check);
     const next = run.project([...batch, read(3)], incremental, 111_000);
     assert.deepEqual(next.slice(0, check.length), check);
     assert.match(JSON.stringify(next.at(-1)), /10%/);
@@ -151,6 +183,44 @@ for (const incremental of [false, true]) {
     assert.equal(run.adaptive!.stats.checkpoints, 2);
     assert.deepEqual(batch, original);
     assert.equal(run.deadline, 120_000);
+  });
+
+  test(`${kind}: compaction and expiry retire checkpoints even on an already projected context`, () => {
+    for (const compact of [false, true]) {
+      const run = new Run(on, undefined, 0);
+      run.noteTool("edit", false);
+      const first = run.project([head, prompt, read(1)], incremental, 1_000);
+      run.noteTool("write", true);
+      const second = run.project([...first, read(2)], incremental, 2_000);
+      const original = structuredClone(second);
+      assert.match(JSON.stringify(second), /Files changed.*failure/);
+      run.compacted = compact;
+      const time = compact ? 3_000 : run.deadline;
+      const reset = run.project(second, incremental, time);
+      assert.doesNotMatch(JSON.stringify(reset), /Files changed|failure|00:00:0[12] UTC/);
+      assert.equal(reset.length, compact ? 5 : 4);
+      if (compact)
+        assert.match(JSON.stringify(reset.at(-1)), /00:00:03 UTC.*After compaction/);
+      else assert.match(JSON.stringify(reset[0]), /window has ended/);
+      assert.deepEqual(run.project(reset, incremental, time + 1), reset);
+      run.noteAssistant(answer("Transient", { stopReason: "error" }));
+      assert.deepEqual(
+        run.project(structuredClone(second), incremental, time + 2),
+        reset,
+      );
+      assert.deepEqual(second, original);
+    }
+  });
+
+  test(`${kind}: reset preserves other extensions' notes after the same tool result`, () => {
+    const run = new Run(on, undefined, 0);
+    run.noteTool("edit", false);
+    const first = run.project([head, prompt, read(1)], incremental, 1_000);
+    const own = first.at(-1)!;
+    assert.ok(own.role === "custom" || own.role === "system");
+    const other = { ...own, content: "Another extension" };
+    const result = run.project([...first.slice(0, -1), other], incremental, run.deadline);
+    assert.deepEqual(result.at(-1), other);
   });
 }
 
@@ -163,7 +233,7 @@ test("only current scheduler entries receive instructions, never history, unrela
   const scheduler = run.continuation(boundary(active), 200)!;
   assert.ok(scheduler.content);
   assert.doesNotMatch(scheduler.content, /follow|continue|deadline|Time:/i);
-  const current = reminder(scheduler.content, 205);
+  const current = nextCycle(run, scheduler.content, 205);
   const history = [
     head,
     answer("First"),
@@ -195,4 +265,161 @@ test("only current scheduler entries receive instructions, never history, unrela
   assert.match(JSON.stringify(expired.at(-1)), /no user input/);
   assert.deepEqual(history, original);
   assert.equal(run.used, 1);
+});
+
+test("Adaptive reserves once, then requires a new cycle, parent and matching projected pair", () => {
+  for (const kind of [
+    "no cycle",
+    "wrong parent",
+    "changed reply",
+    "changed barrier",
+    "match",
+  ]) {
+    const run = new Run({ ...on, limit: 1 }, undefined, 0);
+    const reply = answer("Checking", { endTurn: false, responseId: "id" });
+    run.noteAssistant(reply);
+    const event = boundary(reply);
+    const { content } = run.continuation(event, 100, "parent")!;
+    assert.ok(content);
+    assert.equal(run.continuation(event, 100, "parent"), undefined);
+    const resumes = run.adaptive!.resumes;
+    assert.equal(resumes.proposed, 1);
+    assert.equal(resumes.observed, 0);
+    const entry =
+      kind === "no cycle"
+        ? reminder(content, 101)
+        : nextCycle(run, content, 101, kind === "wrong parent" ? "old" : "parent");
+    if (kind === "changed reply") reply.responseId = "other";
+    if (kind === "changed barrier") entry.content = "Another extension";
+    const context = [head, prompt, reply, entry];
+    const first = run.project(context, false, 110);
+    assert.deepEqual(run.project(context, false, 5000), first);
+    assert.equal(resumes.observed, Number(kind === "match"));
+    assert.equal(resumes.unconfirmed, Number(kind !== "match"));
+    assert.equal(resumes.replies, 0);
+    assert.equal(
+      JSON.stringify(first).includes("automated continuation"),
+      kind === "match",
+    );
+    run.noteAssistant(answer("Transient", { stopReason: "error" }));
+    assert.equal(resumes.replies, 0);
+    assert.deepEqual(run.project(context, false, 6000), first);
+    run.noteAssistant(answer("Finished"));
+    run.noteAssistant(answer("Another"));
+    resumes.finish();
+    assert.equal(resumes.replies, Number(kind === "match"));
+    assert.equal(resumes.notObserved, 0);
+    assert.equal(run.used, 1);
+  }
+});
+
+test("a compaction checkpoint at the prompt survives retries without moving to later turns", () => {
+  const run = new Run(on, undefined, 0);
+  run.compacted = true;
+  const before = [head, prompt];
+  const first = run.project(before, false, 109_000);
+  assert.match(JSON.stringify(first[0]), /After compaction.*10%/);
+  assert.deepEqual(run.project(before, false, 110_000), first);
+  assert.deepEqual(run.project(first, false, 115_000), first);
+  run.noteAssistant(answer("Transient", { stopReason: "error" }));
+  assert.deepEqual(run.project(before, false, 115_500), first);
+  assert.equal(run.adaptive!.stats.checkpoints, 1);
+  run.noteAssistant(answer("Step"));
+  const next = run.project([...before, read(5)], false, 116_000);
+  assert.doesNotMatch(JSON.stringify(next), /After compaction|10%/);
+  assert.doesNotMatch(
+    JSON.stringify(run.project(before, false, 120_000)),
+    /After compaction|10%|<!--pi-insistent:/,
+  );
+});
+
+test("a modified separator on retry cannot reuse the reminder or claim the next reply", () => {
+  for (const change of [{ content: "Other reminder" }, { details: { other: true } }]) {
+    const run = new Run(on, undefined, 0);
+    const reply = answer("Checking", { endTurn: false });
+    run.noteAssistant(reply);
+    const proposal = run.continuation(boundary(reply), 100)!;
+    const entry = nextCycle(run, proposal.content!, 101);
+    const history = [head, prompt, reply];
+    const first = run.project([...history, entry], false, 200);
+    assert.match(JSON.stringify(first.at(-1)), /automatic continuations remaining/i);
+    assert.deepEqual(run.project(first, false, 300), first);
+    run.noteAssistant(answer("Transient", { stopReason: "error" }));
+    const altered = run.project([...history, { ...entry, ...change }], false, 400);
+    assert.doesNotMatch(JSON.stringify(altered), /automatic continuations remaining/i);
+    run.noteAssistant(answer("Finished"));
+    assert.equal(run.adaptive!.resumes.observed, 1);
+    assert.equal(run.adaptive!.resumes.replies, 0);
+    assert.equal(run.used, 1);
+  }
+});
+
+test("a retry of an unchanged tool context cannot introduce a clock tick or consume a warning", () => {
+  for (const incremental of [false, true]) {
+    const run = new Run(on, undefined, 0);
+    const before = [head, prompt, read(10)];
+    const first = run.project(before, incremental, 1000);
+    run.noteAssistant(answer("Transient", { stopReason: "error" }));
+    assert.deepEqual(run.project(before, incremental, 110_000), first);
+    const after = run.project([...before, read(11)], incremental, 111_000);
+    assert.deepEqual(after.slice(0, first.length), first);
+    assert.match(JSON.stringify(after.at(-1)), /00:01:51 UTC.*10%/);
+  }
+});
+
+test("the first prompt keeps its prefix on late retries, even before any clock note", () => {
+  const run = new Run(on, undefined, 0);
+  const first = run.project([head, prompt], false, 0);
+  assert.deepEqual(run.project([head, prompt], false, 109_000), first);
+  const next = run.project([head, prompt, read(10)], false, 111_000);
+  assert.match(JSON.stringify(next.at(-1)), /00:01:51 UTC.*10%/);
+});
+
+test("successful bash carries no semantic claim, and the same update can follow a useful read", () => {
+  const run = new Run(on, undefined, 0);
+  run.noteTool("bash", false);
+  const projected = run.project(
+    [head, prompt, { ...read(10), toolName: "bash" }],
+    false,
+    1000,
+  );
+  assert.equal(projected.length, 3);
+  assert.doesNotMatch(JSON.stringify(projected), /Files changed|tests passed/i);
+  const reply = answer("Checking", { endTurn: false });
+  run.noteAssistant(reply);
+  assert.ok(run.continuation(boundary(reply), 1001)?.content);
+  run.noteTool("read", false);
+  run.noteAssistant(reply);
+  assert.ok(run.continuation(boundary(reply), 1002)?.content);
+});
+
+test("Strata and other chat profiles share one stable checkpoint per batch with limit zero", () => {
+  let firstNote: string | undefined;
+  for (const id of ["strata", "other"]) {
+    const model = { provider: "strata-engine", api: "openai-completions", id };
+    const run = new Run({ ...on, limit: 0 }, undefined, 0, false, model);
+    const first = [head, prompt, read(5)];
+    for (let n = 0; n < 7; n++) run.noteTool("read", false);
+    assert.equal(run.project(first, false, 1_000).length, first.length);
+    const batch = [
+      ...first,
+      { ...read(6), toolName: "edit" },
+      { ...read(7), isError: true },
+    ];
+    run.noteTool("edit", false);
+    run.noteTool("read", true);
+    run.compacted = true;
+    const context = run.project(batch, false, 2_000);
+    const note = JSON.stringify(context.at(-1));
+    firstNote ??= note;
+    assert.equal(note, firstNote);
+    assert.match(note, /reconcile the summary.*failure.*focused test or inspection/);
+    assert.match(note, /A denial is not permission/);
+    assert.match(note, /Progress checkpoint.*requested outcome/);
+    assert.equal(context.length, batch.length + 1);
+    assert.doesNotMatch(JSON.stringify(context), /<!--pi-insistent:|tests passed/);
+    assert.deepEqual(run.project(batch, false, 3_000), context);
+    assert.equal(run.adaptive!.stats.checkpoints, 1);
+    assert.equal(run.used, 0);
+  }
 });

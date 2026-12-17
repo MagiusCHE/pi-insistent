@@ -45,9 +45,11 @@ export default function insistent(pi: ExtensionAPI) {
   let settings = DEFAULTS;
   let startupMode: Mode | undefined;
   let run: Run | undefined;
+  let generation = 0;
   let detach: (() => void)[] = [];
   let last = "";
   let lastAdaptive = "";
+  let skipped = false;
 
   function mode() {
     if (!run) return settings.mode;
@@ -61,12 +63,16 @@ export default function insistent(pi: ExtensionAPI) {
     return `${n} request${n === 1 ? "" : "s"} prepared`;
   }
 
+  function count(active: Run) {
+    return `${active.adaptive?.resumes.observed ?? active.used}/${active.settings.limit}`;
+  }
+
   function footer(ctx: ExtensionContext) {
     if (!ctx.hasUI) return;
-    const count = run ? ` · ${run.used}/${settings.limit}` : "";
+    const progress = run ? ` · ${count(run)}${run.adaptive ? " resumed" : ""}` : "";
     ctx.ui.setStatus(
       NAME,
-      settings.mode === "off" ? undefined : `Insistent · ${mode()}${count}`,
+      settings.mode === "off" ? undefined : `Insistent · ${mode()}${progress}`,
     );
   }
 
@@ -90,8 +96,10 @@ export default function insistent(pi: ExtensionAPI) {
         ? ` · deadline ${new Date(active.deadline).toISOString()}`
         : "";
     const current = active
-      ? `${source}${active.used}/${settings.limit} continuations${deadline}`
-      : last;
+      ? `${source}${count(active)} continuations${deadline}`
+      : skipped && !policy
+        ? "Last trigger: no run (ineligible custom message)."
+        : last;
     const effort = policy?.persistentEffort
       ? `Persistent effort (API: ${PERSISTENT_EFFORT}) · ${active ? prepared(active) : "next prompt"}`
       : policy
@@ -103,7 +111,7 @@ export default function insistent(pi: ExtensionAPI) {
       current,
     ];
     if (topic === "status") {
-      if (!policy)
+      if (!policy && !skipped)
         lines.push(
           active?.adaptive ? adaptiveStatus(active.adaptive, Date.now()) : lastAdaptive,
         );
@@ -113,12 +121,14 @@ export default function insistent(pi: ExtensionAPI) {
   }
 
   function finish(ctx: ExtensionContext, reason: string) {
+    generation++;
     if (!run) return;
     run.adaptive?.rejectPending(reason);
+    run.adaptive?.resumes.finish();
     lastAdaptive = run.adaptive ? adaptiveStatus(run.adaptive, Date.now()) : "";
-    const count = run.codex ? ` · ${prepared(run)}` : "";
+    const requests = run.codex ? ` · ${prepared(run)}` : "";
     const source = run.delegated ? "delegation" : "prompt";
-    last = `Last ${source}: ${mode()} · ${run.used}/${settings.limit} continuations${count} · ${reason}`;
+    last = `Last ${source}: ${mode()} · ${count(run)} continuations${requests} · ${reason}`;
     run = undefined;
     for (const unsubscribe of detach) unsubscribe();
     detach = [];
@@ -133,6 +143,7 @@ export default function insistent(pi: ExtensionAPI) {
   function restoreBranch(ctx: ExtensionContext) {
     finish(ctx, "branch changed");
     last = lastAdaptive = "";
+    skipped = false;
     settings = restore(ctx.sessionManager.getBranch());
     if (startupMode) settings = { ...settings, mode: startupMode };
     footer(ctx);
@@ -187,11 +198,20 @@ export default function insistent(pi: ExtensionAPI) {
     finish(ctx, "superseded");
     if (settings.mode === "off") return;
     const delegated = event.messageType === "custom" && isDelegation(event.message);
-    if (event.messageType !== "user" && !delegated) return;
+    skipped = event.messageType !== "user" && !delegated;
+    if (skipped) return;
     const selected = settings;
-    const policy = await loadPolicy(ctx.model);
-    if (selected !== settings || ctx.signal?.aborted) return;
-    run = new Run(selected, policy, Date.now(), delegated, ctx.model);
+    const starting = generation;
+    const model = ctx.model;
+    const policy = await loadPolicy(model);
+    if (starting !== generation || selected !== settings || ctx.signal?.aborted) return;
+    const active = new Run(selected, policy, Date.now(), delegated, model);
+    run = active;
+    // Pi snapshots handlers before dispatch. Unsubscribing cannot invalidate
+    // a callback already in that snapshot, so also check its owning run.
+    function close(current: ExtensionContext, reason: string) {
+      if (run === active) finish(current, reason);
+    }
     let initialRole: "user" | "custom" | undefined = event.messageType;
     footer(ctx);
 
@@ -201,40 +221,47 @@ export default function insistent(pi: ExtensionAPI) {
       pi.on("message_start", ({ message }, current) => {
         const fromSession =
           message.role === "custom" && message.customType === SESSION_MESSAGE;
-        if (!run || (message.role !== "user" && !fromSession)) return;
+        if (run !== active || (message.role !== "user" && !fromSession)) return;
         // The first user message after a delegation is already steering.
         if (message.role !== initialRole) finish(current, "steering or follow-up");
         initialRole = undefined;
       }),
       pi.on("message_end", ({ message }) => {
-        if (!run) return;
+        if (run !== active) return;
         if (message.role === "assistant") return run.noteAssistant(message);
         if (message.role === "toolResult")
           run.noteTool(message.toolName, message.isError);
       }),
       pi.on("session_compact", () => {
-        if (run) run.compacted = true;
+        if (run === active) run.compacted = true;
       }),
       pi.on("session_compact_failed", (_, current) =>
-        finish(current, "compaction failed"),
+        close(current, "compaction failed"),
       ),
-      pi.on("model_select", (_, current) => finish(current, "model changed")),
+      pi.on("model_select", (_, current) => close(current, "model changed")),
       pi.on("context_with_system", ({ messages }, current) => {
-        if (!run || current.signal?.aborted) return;
+        if (run !== active || current.signal?.aborted) return;
         const compat = current.model?.compat;
         const incremental =
           !!compat &&
           "supportsMidConvoSystemMessages" in compat &&
           compat.supportsMidConvoSystemMessages === true;
-        return { messages: run.project(messages, incremental, Date.now()) };
+        const observed = run.adaptive?.resumes.observed;
+        const projected = run.project(messages, incremental, Date.now());
+        if (observed !== run.adaptive?.resumes.observed) footer(current);
+        return { messages: projected };
       }),
       pi.on("agent_before_settle", (event, current) => {
-        if (!run || current.signal?.aborted) return;
+        if (run !== active || current.signal?.aborted) return;
         if (current.hasPendingMessages()) {
           run.adaptive?.rejectPending("pending messages");
           return;
         }
-        const proposal = run.continuation(event, Date.now());
+        const proposal = run.continuation(
+          event,
+          Date.now(),
+          run.adaptive ? current.sessionManager.getLeafId() : null,
+        );
         if (!proposal) return;
         if (proposal.stopped !== undefined) {
           if (current.hasUI)
@@ -259,15 +286,35 @@ export default function insistent(pi: ExtensionAPI) {
         };
       }),
       pi.on("agent_settled", ({ aborted }, current) =>
-        finish(current, aborted ? "aborted" : "settled"),
+        close(current, aborted ? "aborted" : "settled"),
       ),
     ];
-    if (run.adaptive && ctx.model?.api === "openai-responses") {
-      const target = ctx.model;
+    if (run.adaptive) {
+      const { resumes } = run.adaptive;
+      detach.push(
+        pi.on("agent_start", (_, current) => {
+          if (run === active) resumes.startCycle(current.sessionManager.getLeafEntry());
+        }),
+      );
+    }
+    if (
+      run.adaptive &&
+      model &&
+      (model.api === "openai-responses" || run.adaptive.strataDiagnostics)
+    ) {
+      const target = model;
       const adaptive = run.adaptive;
       detach.push(
+        pi.on("after_provider_response", () => {
+          if (run === active) adaptive.startAttempt();
+        }),
         pi.on("provider_stream_event", (event) => {
-          if (event.model === target.id && event.provider === target.provider)
+          if (
+            run === active &&
+            event.api === target.api &&
+            event.model === target.id &&
+            event.provider === target.provider
+          )
             adaptive.noteStream(event);
         }),
       );
@@ -275,7 +322,7 @@ export default function insistent(pi: ExtensionAPI) {
     if (policy) {
       detach.push(
         pi.on("before_provider_request", ({ payload }, current) => {
-          if (!run?.codex || current.signal?.aborted) return;
+          if (run !== active || !run.codex || current.signal?.aborted) return;
           const projected = run.codex.project(
             payload,
             current.model,

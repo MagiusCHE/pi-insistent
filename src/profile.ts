@@ -1,10 +1,18 @@
-// Request guidance only. Profiles never select the Codex strategy, change
-// effort, trust endpoints or assume that a model will emit a particular signal.
+// Adaptive guidance and transport capabilities. Neither selects a Codex
+// strategy, changes effort or assumes a model will emit a particular signal.
 export type AdaptiveModel = { provider: string; api: string; id: string };
+
+export function hasStrataDiagnostics(model?: AdaptiveModel) {
+  return (
+    model?.provider === "strata-engine" &&
+    model.id === "strata" &&
+    (model.api === "openai-completions" || model.api === "openai-responses")
+  );
+}
 
 export function profileFor(model?: AdaptiveModel) {
   if (model?.api === "openai-completions") {
-    if (model.provider === "strata-engine" && model.id === "strata") return "Strata chat";
+    if (hasStrataDiagnostics(model)) return "Strata chat";
     return "Chat Completions";
   }
   if (

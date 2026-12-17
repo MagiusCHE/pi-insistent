@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Match each Adaptive continuation to the cleaned assistant reply and its request attempt. Reject changed identities and conflicting Responses events. Read text phases only on adapters with Pi's Responses signature format.
+- Count observed Adaptive resume contexts in the footer and status. Show proposals, reserved slots, replies and unconfirmed or unobserved follow-ups separately, including when a later handler vetoes a restart.
+- Isolate successive delegations from stale event handlers. Break down malformed markers and report Strata tool warnings on Chat Completions and Responses without storing response text or rejected arguments. A matching warning blocks a marker-based restart.
+- Keep Adaptive checkpoints stable across retries after compaction. Preserve the existing Codex Persistent and catalog guidance-only paths.
+
 ## [0.2.2] - 2026-12-16
 
 - Accept one to three plain progress lines before the current adaptive marker. Check each line for ambiguous formatting and compare the entire normalized update to prevent repeated continuations.

@@ -4,7 +4,8 @@ import type {
   AgentBeforeSettleEvent,
   ContextWithSystemEvent,
 } from "@earendil-works/pi-coding-agent";
-import { AdaptiveTurn, BOUNDARY, CONTINUATION } from "./adaptive.ts";
+import { AdaptiveTurn } from "./adaptive.ts";
+import { BOUNDARY, CONTINUATION } from "./resume.ts";
 import { CodexTurn, type Policy } from "./codex.ts";
 import type { AdaptiveModel } from "./profile.ts";
 import type { Settings } from "./settings.ts";
@@ -72,7 +73,7 @@ export class Run {
     this.seconds = budgetSeconds(settings, policy);
     this.deadline = now + this.seconds * 1000;
     if (!policy && settings.mode === "on")
-      this.adaptive = new AdaptiveTurn(model, now, this.deadline);
+      this.adaptive = new AdaptiveTurn(model, now, this.deadline, settings.limit);
     this.scheduleRefresh(now);
   }
 
@@ -210,7 +211,11 @@ export class Run {
     return { stopped };
   }
 
-  continuation(event: AgentBeforeSettleEvent, now: number): Continuation | undefined {
+  continuation(
+    event: AgentBeforeSettleEvent,
+    now: number,
+    parentId: string | null = null,
+  ): Continuation | undefined {
     if (
       event.outcome !== "completed" ||
       event.continue ||
@@ -227,15 +232,12 @@ export class Run {
     }
     const reply = event.context.contextMessages.at(-1);
     if (reply?.role !== "assistant" || reply.timestamp !== this.lastAssistant) {
-      this.adaptive?.rejectPending("superseded");
+      this.adaptive?.rejectPending("response replaced");
       return;
     }
-    const signal = progressSignal(
-      reply,
-      !!this.policy?.persistentEffort && !!this.codex?.requests,
-      this.adaptive?.markedProgress,
-      this.adaptive?.endTurnFor(reply),
-    );
+    const signal = this.adaptive
+      ? this.adaptive.signalFor(reply)
+      : progressSignal(reply, !!this.policy?.persistentEffort && !!this.codex?.requests);
     if (!signal) {
       this.adaptive?.rejectPending("replaced or final");
       return;
@@ -251,11 +253,11 @@ export class Run {
     if (this.seen.has(fingerprint)) return this.stop("repeated update without progress");
     this.seen.add(fingerprint);
     this.used++;
+    const remaining = this.settings.limit - this.used;
     if (this.adaptive) {
-      this.adaptive.continued(signal);
+      this.adaptive.propose(signal, remaining, parentId);
       return { content: BOUNDARY };
     }
-    const remaining = this.settings.limit - this.used;
     const content = `Pi Insistent: the preceding response was marked unfinished. This is an automated reminder, not user approval. Follow the latest user instructions. Verify remaining work if useful, or finish now if complete, blocked or awaiting approval. Automatic continuations remaining for this prompt: ${remaining}.`;
     return { content };
   }

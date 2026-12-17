@@ -13,6 +13,7 @@ const fallback = duration(PORTABLE_SECONDS);
 
 export function adaptiveStatus(turn: AdaptiveTurn, now: number): string {
   const s = turn.stats;
+  const r = turn.resumes;
   const elapsed =
     now - turn.started < 1000
       ? "<1 s"
@@ -20,12 +21,26 @@ export function adaptiveStatus(turn: AdaptiveTurn, now: number): string {
   const decided = s.accepted + s.rejected;
   const rate = decided ? ` · ${Math.round((100 * s.accepted) / decided)}% accepted` : "";
   const reasons = Array.from(turn.rejections, ([why, n]) => `${why}: ${n}`).join(", ");
+  const formats = Array.from(turn.formats, ([why, n]) => `${why}: ${n}`).join(", ");
   return [
     `Adaptive profile: ${turn.profile} · elapsed ${elapsed} · deadline ${new Date(turn.deadline).toISOString()}`,
     `Requests prepared: ${s.requests} · guidance: ${s.guidance} · checkpoints: ${s.checkpoints}`,
+    `Proposed: ${r.proposed} · resume observed: ${r.observed} · reply observed: ${r.replies} · unconfirmed: ${r.unconfirmed} · not observed: ${r.notObserved}`,
+    `Reserved: ${r.proposed}/${turn.limit} · The headline counts observed resume contexts. HTTP delivery is unknown.`,
     `Markers: ${s.offered} offered · ${s.detected} detected · ${s.accepted} accepted · ${s.rejected} rejected${reasons ? ` (${reasons})` : ""}${rate}`,
-    `Marker checks: ${s.checks} · ${s.absent} absent · ${s.mismatched} mismatched · ${s.malformed} malformed`,
-    `Continuations by signal: endTurn ${s.endTurn} · commentary ${s.commentary} · marker ${s.accepted}`,
+    `Marker checks: ${s.checks} · ${s.absent} absent · ${s.mismatched} mismatched · ${s.malformed} malformed · ${s.notOffered} not offered`,
+    ...(s.malformed
+      ? [
+          `Malformed: ${s.syntax} syntax · ${s.malformed - s.syntax} invalid records${formats ? ` (${formats})` : ""}`,
+        ]
+      : []),
+    `Signals: ${s.nativeVeto} native veto · ${s.tool} tool · ${s.replaced} response replaced · ${s.unmatched} uncorrelated`,
+    ...(turn.strataDiagnostics
+      ? [
+          `Strata: ${s.strataRejected} rejected calls · ${s.strataUnread} unread markup (affected replies)`,
+        ]
+      : []),
+    `Proposals by signal: endTurn ${s.endTurn} · commentary ${s.commentary} · marker ${s.accepted}`,
   ].join("\n");
 }
 

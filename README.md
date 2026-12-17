@@ -58,7 +58,7 @@ A delegation stays a custom message, not user approval. Insistent never sends a 
 
 You only need `/insistent on`. The other settings are optional. Type `/insistent limit` or `/insistent budget` without a value to see the current setting and examples without changing it.
 
-- **Limit = how many times.** Each time Insistent restarts an unfinished response, it uses one continuation. The initial request and normal tool calls do not count. A higher number allows more attempts but never forces them. Set `/insistent limit 0` to keep reminders without automatic restarts.
+- **Limit = how many times.** Insistent reserves one slot when it proposes a continuation. A later veto can leave that slot used even if Pi never resumes. The initial request and normal tool calls are free of this limit. Set `/insistent limit 0` to keep reminders without automatic restarts.
 - **Budget = how long.** The clock starts with each new user prompt or delegation, not the first continuation. It is not a token or spending cap. Use `/insistent budget default` for the model's catalog window and refresh rules when available, otherwise 30 minutes. Setting a number selects a fixed window and disables refresh.
 
 For example, `/insistent limit 3` and `/insistent budget 15` allow up to three automatic continuations in the first 15 minutes. If the third continuation starts at minute 14, the response can finish after minute 15. A normal final answer stops immediately, even when both allowances remain.
@@ -70,17 +70,19 @@ For example, `/insistent limit 3` and `/insistent budget 15` allow up to three a
 1. **At a new user prompt or eligible delegation**, it opens one time window and one continuation counter. It adds request-local guidance about the actual deliverable, verification and when to stop. Other custom notifications don't start a job.
 2. **During tool use**, portable guidance reacts to `write` or `edit`, a tool failure, eight more tool results, or a successful compaction. On requests using Codex Persistent effort, the model's own instructions and clock replace those reminders. There is no separate evaluator model. Pi retains control of tools, retry policy and compaction.
 3. **Before Pi settles**, only a clean `stop` is eligible. With Persistent effort, the response-level `end_turn: false` is decisive, even when a text item says `final_answer`. Without Persistent effort, Insistent recognizes `end_turn: false` or exclusively `commentary` text signatures unless the reply is explicitly final. Adaptive runs can also use the progress marker below. `endTurn: true`, errors, aborts, truncation and tool calls are not restarted. Plain text such as “I will check” is **not** a signal.
-4. **On continuation**, Pi appends a hidden, extension-authored `pi-insistent:continue` message and schedules the next request through `agent_before_settle`. Pi stores this scheduling entry in the session. Insistent removes it from Persistent requests. Adaptive stores only a neutral separator and adds the actual reminder to the outgoing context. Pi renders custom messages in the user role; they are not human commands or approvals. New user steering, a queued follow-up, a model change or failed compaction disarms the old task. Existing continuation proposals take precedence. Repeating the same update without a successful intervening tool result stops the loop.
+4. **At `agent_before_settle`**, Insistent can propose a continuation with a hidden, extension-authored `pi-insistent:continue` message. Pi can store that entry even if a later handler vetoes the proposal. Insistent removes it from Persistent requests. Adaptive stores only a neutral separator and adds the reminder to the matching outgoing context. Pi renders custom messages in the user role. They confer no approval. New user steering, a queued follow-up, a model change or failed compaction disarms the old task. Existing continuation proposals take precedence. Repeating the same update without a successful intervening tool result stops automatic restarts.
 
 Extra requests may consume time, tokens and quota. The limits govern **only continuations requested by Pi Insistent**. They never kill an in-flight call or stop Pi's ordinary tool loop. No timers run in the background. The extension cannot guarantee correctness or enforce permissions; keep your normal safeguards enabled.
 
 ## Adaptive continuations
 
-**Adaptive runs only when neither Codex strategy was selected.** The profile adjusts the wording, not the model, tools, permissions or reasoning effort. It asks the agent to check each requested outcome against evidence, address gaps within scope and report anything it could not verify.
+**Adaptive runs only when neither Codex strategy was selected.** The profile adjusts the guidance and identifies available transport signals. Pi keeps its selected model, tools, permissions and reasoning effort. The guidance asks the agent to check each requested outcome against evidence, address gaps within scope and report anything it could not verify.
 
-- **Responses:** Prefer native progress signals. On `openai-responses`, Insistent also reads a boolean `end_turn` from a completed streaming response when its ID, provider and model match Pi's reply. It does not add fields to the saved message. A final flag or `final_answer` phase vetoes an adaptive continuation.
-- **Chat Completions:** Pi's `openai-completions` adapter usually has neither signal. The shorter guidance explains how to ask for another turn. For `strata-engine/strata` on this API it explicitly separates tool calls, text-only progress and final answers.
+- **Responses:** Adaptive reads Pi's v1 text phases on the OpenAI, Azure OpenAI and Codex Responses adapters. A final flag or trusted `final_answer` phase vetoes a continuation. On `openai-responses`, a completed stream can also supply a boolean `end_turn` for the same attempt, response ID, provider and model. Conflicting evidence blocks the continuation. Insistent leaves Pi's saved flags intact.
+- **Chat Completions:** Pi's `openai-completions` adapter usually has neither signal. On Strata chat, Insistent checks the first nonempty stream ID against Pi's reply.
 - **Portable:** Other adapters use general verification guidance. All adaptive profiles can use the fallback below if no native signal is present.
+
+For `strata-engine/strata` on `openai-completions` or `openai-responses`, a warning about rejected tool calls or unread tool markup blocks a marker-based restart. The warning must appear on the final Chat chunk or terminal Responses envelope and match the reply ID. Insistent counts affected replies once per warning type without inspecting rejected arguments or retrying the call. Pi still handles normal tool calls.
 
 ### Text fallback
 
@@ -89,6 +91,8 @@ If the model would otherwise stop at a progress update and can take another auth
 Insistent removes a valid control line before Pi saves the reply. Repetition detection uses the **whole update**, ignoring blank separators, line-ending differences and padding around each line. If an otherwise valid record starts with blank lines, Insistent removes them and the marker but rejects the request as `format`. It leaves bare or stale markers, block quotes, fenced or indented code, headings, labels ending in a colon, extra text after the marker and ambiguous multi-block replies untouched. The raw text may still be visible while streaming.
 
 Cleanup and continuation are separate. A valid marker alongside a tool call is removed, but Pi handles the tool normally and Insistent spends no continuation. Tool arguments and thinking blocks are never rewritten. Use `/insistent limit 0` to keep guidance without offering a marker.
+
+At settlement, the last assistant reply must still match the response seen at `message_end` after cleanup. An identical copy is fine. Changing its text, signatures, timestamp, provider, API, selected or reported model, stop reason, tool presence or final flag invalidates the signal. If the reply had an ID, that ID must still match. Adapters that supply no ID can still use the marker.
 
 The model is instructed not to signal when complete, blocked or awaiting input or approval. **An unmarked `stop` without native evidence ends the task**, even if work remains. The extension does not guess intent from prose or run an independent review.
 
@@ -100,15 +104,26 @@ Checkpoints follow the last tool result of a batch. On adapters that flatten sys
 
 ### Reading `/insistent status`
 
-For an active or completed adaptive task, status shows the profile, elapsed time, deadline, requests prepared, guidance, new checkpoints and continuations by signal. `0/10` means no extra requests were scheduled, not that guidance was absent.
+For an active or completed adaptive task, **`N/limit` counts observed resume contexts**. For example, `0/10` with `Reserved: 1/10` means that Insistent proposed a continuation and has yet to see a matching context. None of these counters confirms HTTP delivery.
+
+| Counter                 | What Pi Insistent saw                                                                                                            |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `Proposed` / `Reserved` | A proposal at settlement used one slot. The signal breakdown counts proposals.                                                   |
+| `resume observed`       | A new Pi cycle and a context ending in this task's neutral separator after the same reply. Retries count once.                   |
+| `reply observed`        | A subsequent assistant message for that resume, excluding errors and aborts. This says nothing about whether the task succeeded. |
+| `unconfirmed`           | Work followed, but the context could not be tied to the proposal.                                                                |
+| `not observed`          | The run closed with a proposal still pending. The cause may be unknown.                                                          |
+
+If the last custom message was ineligible, status reports that no run started. Steering and follow-ups have their own stop reason.
 
 `offered` counts requests containing the marker instructions. `detected` counts replies containing this task's exact marker in visible text. The acceptance percentage is `accepted / (accepted + rejected)` when there are decisions. For example, one marker alongside a tool and one accepted text-only update give 50%. This measures marker handling, not model quality. Rejections include a reason.
 
-`Marker checks` counts assistant replies inspected after the task first received a marker, including final answers. If `detected` is zero, check this line before assuming the handler did not run:
+`accepted` records the decision to propose a marker-based restart, even if a later handler vetoes it. `Marker checks` counts replies inspected after the first offer, including final answers. `not offered` counts replies to contexts without marker instructions, such as a run with `limit 0`. Use the other counters to investigate a missed continuation.
 
-- `absent`: no recognizable control prefix in visible text. This is normal for final answers.
-- `mismatched`: a well-formed marker was present, but not the one issued for this task. This does not identify its source.
-- `malformed`: a broken control or invalid record. An exact marker in an invalid record also counts as `detected` and `rejected`.
+- `absent` means there was no recognizable control prefix in visible text. This is normal for final answers.
+- `mismatched` means a well-formed marker differed from the current task's marker. Its source is unknown.
+- `malformed` covers broken syntax and invalid records. The breakdown identifies issues such as indentation, line count, Markdown, multiple text blocks and extra suffixes. An exact marker in an invalid record also counts as `detected` and `rejected`.
+- `Signals` shows native vetoes, tool calls, replaced responses and uncorrelated stream evidence.
 
 These diagnostics stay in memory, contain no prompt, reply or marker text and reset on reload or branch change.
 
