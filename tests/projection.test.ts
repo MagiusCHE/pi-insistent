@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import { CONTINUATION, Run } from "../src/run.ts";
 import { answer, boundary } from "./fixtures.ts";
 
@@ -212,6 +213,23 @@ for (const incremental of [false, true]) {
     }
   });
 
+  test(`${kind}: expiry on retry retires both versions of a compacted checkpoint`, () => {
+    const run = new Run(on, undefined, 0);
+    run.noteTool("edit", false);
+    const original = run.project([head, prompt, read(1)], incremental, 1_000);
+    run.compacted = true;
+    const compacted = run.project(original, incremental, 2_000);
+    assert.match(JSON.stringify(original), /Files changed/);
+    assert.match(JSON.stringify(compacted), /After compaction/);
+    run.noteAssistant(answer("Transient", { stopReason: "error" }));
+    for (const before of [original, compacted]) {
+      const expired = run.project(structuredClone(before), incremental, run.deadline);
+      assert.match(JSON.stringify(expired[0]), /window has ended/);
+      assert.doesNotMatch(JSON.stringify(expired), /After compaction|Files changed/);
+      assert.equal(expired.length, 3);
+    }
+  });
+
   test(`${kind}: reset preserves other extensions' notes after the same tool result`, () => {
     const run = new Run(on, undefined, 0);
     run.noteTool("edit", false);
@@ -222,7 +240,108 @@ for (const incremental of [false, true]) {
     const result = run.project([...first.slice(0, -1), other], incremental, run.deadline);
     assert.deepEqual(result.at(-1), other);
   });
+
+  test(`${kind}: intervening system updates preserve one checkpoint until reset`, () => {
+    for (const compact of [false, true]) {
+      const run = new Run(on, undefined, 0);
+      run.noteTool("edit", false);
+      const first = run.project([head, prompt, read(1)], incremental, 1_000);
+      const updates = [
+        { role: "system" as const, timestamp: 2, content: "Other extension" },
+        {
+          role: "system" as const,
+          timestamp: 3,
+          content: "",
+          toolsRemoved: [{ name: "edit" }],
+        },
+      ];
+      const moved = [...first.slice(0, -1), ...updates, first.at(-1)!];
+      const original = structuredClone(moved);
+      run.noteAssistant(answer("Transient", { stopReason: "error" }));
+      assert.deepEqual(run.project(moved, incremental, 110_000), original);
+      run.compacted = compact;
+      const now = compact ? 111_000 : run.deadline;
+      const after = run.project(moved, incremental, now);
+      assert.doesNotMatch(JSON.stringify(after), /Files changed/);
+      assert.deepEqual(after.slice(-2), updates);
+      assert.deepEqual(run.project(after, incremental, now + 1), after);
+      assert.deepEqual(moved, original);
+    }
+  });
+
+  test(`${kind}: a different tool result breaks checkpoint attribution`, () => {
+    const run = new Run(on, undefined, 0);
+    run.noteTool("edit", false);
+    const first = run.project([head, prompt, read(1)], incremental, 1_000);
+    const other = { ...read(1), toolCallId: "other" };
+    const moved = [...first.slice(0, -1), other, first.at(-1)!];
+    assert.deepEqual(
+      run.project(moved, incremental, run.deadline).slice(1),
+      moved.slice(1),
+    );
+  });
 }
+
+for (const reset of ["compaction", "expiry"] as const) {
+  test(`${reset} preserves tool changes attached to an incremental checkpoint`, () => {
+    const run = new Run(on, undefined, 0);
+    run.noteTool("edit", false);
+    const originalTool = { name: "write", description: "Write", parameters: {} };
+    const first = run.project(
+      [{ ...head, toolsAdded: [originalTool] }, prompt, read(10)],
+      true,
+      1_000,
+    );
+    const note = first.at(-1)!;
+    assert.equal(note.role, "system");
+    const toolsAdded = [{ name: "inspect", description: "Inspect", parameters: {} }];
+    const toolsRemoved = [{ name: "write" }];
+    const modified = [...first.slice(0, -1), { ...note, toolsAdded, toolsRemoved }];
+    const original = structuredClone(modified);
+    run.compacted = reset === "compaction";
+    const now = run.compacted ? 2_000 : run.deadline;
+    const result = run.project(modified, true, now);
+    assert.deepEqual(getCurrentTools(first), [originalTool]);
+    assert.deepEqual(getCurrentTools(modified), toolsAdded);
+    assert.deepEqual(getCurrentTools(result), toolsAdded);
+    assert.doesNotMatch(JSON.stringify(result), /Files changed/);
+    if (reset === "compaction") assert.match(JSON.stringify(result), /After compaction/);
+    assert.deepEqual(run.project(modified, true, now + 1), result);
+    assert.deepEqual(run.project(result, true, now + 2), result);
+    assert.deepEqual(modified, original);
+  });
+
+  test(`${reset} retires just the checkpoint text when a prompt section was attached`, () => {
+    const run = new Run(on, undefined, 0);
+    run.noteTool("edit", false);
+    const first = run.project([head, prompt, read(10)], true, 1_000);
+    const note = first.at(-1)!;
+    assert.equal(note.role, "system");
+    const sections = { external: "Preserve me", old: null };
+    const modified = [...first.slice(0, -1), { ...note, sections }];
+    run.compacted = reset === "compaction";
+    const now = run.compacted ? 2_000 : run.deadline;
+    const result = run.project(modified, true, now);
+    assert.deepEqual(result.at(-1), { ...note, sections, content: "" });
+    assert.deepEqual(run.project(result, true, now + 1), result);
+  });
+}
+
+test("retry keeps the compaction reminder when a different system note ends the request", () => {
+  const run = new Run(on, undefined, 0);
+  const other = { role: "system", content: "Other extension", timestamp: 20 } as const;
+  const messages = [head, prompt, read(10), other];
+  run.compacted = true;
+  const first = run.project(messages, true, 1_000);
+  assert.match(JSON.stringify(first[0]), /After compaction/);
+  assert.deepEqual(first.at(-1), other);
+  run.noteAssistant(answer("Transient", { stopReason: "error" }));
+  assert.deepEqual(run.project(first, true, 110_000), first);
+  assert.deepEqual(run.project(messages, true, 111_000), first);
+  const next = run.project([...messages, read(21)], true, 112_000);
+  assert.match(JSON.stringify(next.at(-1)), /10%/);
+  assert.doesNotMatch(JSON.stringify(next), /After compaction/);
+});
 
 test("only current scheduler entries receive instructions, never history, unrelated messages or expired tasks", () => {
   const run = new Run(on, undefined, 100);

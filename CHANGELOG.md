@@ -6,6 +6,8 @@
 - Count observed Adaptive resume contexts in the footer and status. Show proposals, reserved slots, replies and unconfirmed or unobserved follow-ups separately, including when a later handler vetoes a restart.
 - Isolate successive delegations from stale event handlers. Break down malformed markers and report Strata tool warnings on Chat Completions and Responses without storing response text or rejected arguments. A matching warning blocks a marker-based restart.
 - Keep Adaptive checkpoints stable across retries after compaction. Preserve the existing Codex Persistent and catalog guidance-only paths.
+- Recognize summaries committed at `turn_end` during an Adaptive task even when Pi skips the compaction notification or records session metadata afterwards. Ignore duplicate notifications for the same entry.
+- Prevent duplicate Adaptive reminders when another extension inserts a system update after a tool result. Preserve tool changes and prompt sections when removing reminders after compaction or expiry, including during retries.
 
 ## [0.2.2] - 2026-12-16
 

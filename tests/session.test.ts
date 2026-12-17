@@ -21,6 +21,7 @@ import {
   type AgentSession,
   type ExtensionAPI,
   type ExtensionUIContext,
+  type SessionCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import insistent from "../index.ts";
 import { CONTINUATION } from "../src/run.ts";
@@ -1311,8 +1312,8 @@ test("provider probe: Responses honors limit zero, and status is read-only mid-r
   );
 });
 
-test("provider probe: a real Pi write triggers a verification reminder without an extra final answer", async (t) => {
-  const write = answer("", {
+function sampleWrite() {
+  return answer("", {
     stopReason: "toolUse",
     content: [
       {
@@ -1323,9 +1324,61 @@ test("provider probe: a real Pi write triggers a verification reminder without a
       },
     ],
   });
+}
+
+for (const persistent of [false, true]) {
+  test(
+    "provider probe: a silent turn_end compaction stays outside " +
+      (persistent ? "Astra Persistent" : "Astra guidance only"),
+    async (t) => {
+      const { session, cwd, contexts, notices } = await setup(
+        t,
+        [sampleWrite(), done()],
+        (pi) => {
+          pi.on("turn_end", ({ entries, toolResults }) => {
+            if (!toolResults.length) return;
+            return {
+              entries: [
+                ...entries,
+                { type: "compaction", firstKeptEntryId: null, summary: "Saved state" },
+              ],
+            };
+          });
+        },
+        true,
+      );
+      const astra = getBuiltinModel("openai-codex", "gpt-6.3-astra");
+      const entry = {
+        ...catalog.models[0],
+        slug: astra.id,
+        ...(persistent ? {} : { supported_reasoning_levels: [] }),
+      };
+      await writeFile(
+        join(cwd, "models_cache.json"),
+        JSON.stringify({ models: [entry] }),
+      );
+      await session.setModel(astra);
+      await session.prompt("/insistent on");
+      await session.prompt("Write a sample file");
+      await session.prompt("/insistent status");
+      assert.match(
+        notices.at(-1)!,
+        persistent ? /codex · persistent/ : /codex · guidance only/,
+      );
+      assert.equal(contexts.length, 2);
+      assert.match(JSON.stringify(contexts[1]), /Saved state/);
+      assert.doesNotMatch(
+        JSON.stringify(contexts[1]),
+        /After compaction|<!--pi-insistent:/,
+      );
+    },
+  );
+}
+
+test("provider probe: a real Pi write triggers a verification reminder without an extra final answer", async (t) => {
   const { session, prompts, contexts, payloads, branch, cwd } = await setup(
     t,
-    [write, answer("Written")],
+    [sampleWrite(), answer("Written")],
     undefined,
     true,
   );
@@ -1549,65 +1602,313 @@ test("provider probe: a follow-up queued during settlement takes priority over a
   assert.equal(session.getLastAssistantText(), "Updated");
 });
 
-test("provider probe: a tool and a controlled compaction keep the Strata marker and the last available slot", async (t) => {
-  let pending = false;
-  let compacted = false;
+for (const notified of [false, true])
+  for (const variant of ["plain", "state", "summary", "tokens", "time"] as const) {
+    if (notified && variant === "state") continue;
+    const match = variant === "plain" || variant === "state";
+    const source = notified ? "session_compact" : "turn_end";
+    test(`provider probe: match the committed summary after ${source} (${variant})`, async (t) => {
+      let notifications = 0;
+      let inserted = false;
+      const { session, branch, notices } = await setup(
+        t,
+        [],
+        (pi) => {
+          pi.on("session_compact", () => {
+            notifications++;
+          });
+          if (notified)
+            pi.on("session_before_compact", ({ preparation, branchEntries }) => {
+              const last = branchEntries.at(-1);
+              assert.ok(last?.type === "custom" && last.customType === "test-state");
+              return {
+                compaction: {
+                  firstKeptEntryId: last.id,
+                  tokensBefore: preparation.tokensBefore,
+                  summary: "Kept state",
+                },
+              };
+            });
+          pi.on("context_with_system", ({ messages }) => {
+            if (match) return;
+            return {
+              messages: messages.map((m) => {
+                if (m.role !== "compactionSummary") return m;
+                if (variant === "summary") return { ...m, summary: "Other state" };
+                if (variant === "tokens")
+                  return { ...m, tokensBefore: m.tokensBefore + 1 };
+                return { ...m, timestamp: m.timestamp + 1 };
+              }),
+            };
+          });
+          pi.on("turn_end", ({ entries }) => {
+            if (inserted) return;
+            inserted = true;
+            const state = { type: "custom" as const, customType: "test-state", data: 1 };
+            if (notified) return { entries: [...entries, state] };
+            return {
+              entries: [
+                ...entries,
+                { type: "compaction", firstKeptEntryId: null, summary: "Kept state" },
+                ...(variant === "state" ? [state] : []),
+              ],
+            };
+          });
+        },
+        true,
+        match ? "after" : "before",
+      );
+      if (notified)
+        session.settingsManager.getCompactionSettings = () => ({
+          enabled: inserted && notifications === 0,
+          reserveTokens: 128000,
+          keepRecentTokens: 1,
+        });
+      const requests = await chatTransport(
+        session,
+        (n) => (n === 1 ? { content: "", write: true } : { content: "Finished" }),
+        strata,
+      );
+      await session.prompt("/insistent on");
+      await session.prompt("/insistent limit 0");
+      await session.prompt("Do the work");
+      assert.equal(notifications, Number(notified));
+      assert.equal(requests.length, 2);
+      assert.equal(branch().filter((e) => e.type === "compaction").length, 1);
+      const expected = variant === "summary" ? /Other state/ : /Kept state/;
+      assert.match(JSON.stringify(requests[1]), expected);
+      assert.equal(
+        JSON.stringify(requests[1]).match(/After compaction/g)?.length ?? 0,
+        Number(match || notified),
+      );
+      // Respect the selected cut, including on limit zero. Compaction must
+      // not reintroduce a tool ledger or the discarded call and its details.
+      assert.doesNotMatch(
+        JSON.stringify(requests[1]),
+        /write=1\/0|probe_write|probe\.txt/,
+      );
+      assert.doesNotMatch(JSON.stringify(branch()), /After compaction|<!--pi-insistent:/);
+      await session.prompt("/insistent status");
+      assert.match(notices.at(-1)!, /Proposed: 0/);
+      await session.prompt("A new task");
+      assert.equal(requests.length, 3);
+      assert.match(JSON.stringify(requests[2]), expected);
+      assert.doesNotMatch(
+        JSON.stringify(requests[2]),
+        /After compaction|<!--pi-insistent:/,
+      );
+    });
+  }
+
+for (const withMessage of [false, true]) {
+  test(`provider probe: match a silent compaction behind metadata (intervening message ${withMessage})`, async (t) => {
+    const { session, branch, contexts } = await setup(
+      t,
+      [sampleWrite(), done()],
+      (pi) => {
+        pi.on("turn_end", ({ entries, toolResults }, ctx) => {
+          if (!toolResults.length) return;
+          const last = ctx.sessionManager.getLeafEntry();
+          assert.ok(last?.type === "message" && last.message.role === "toolResult");
+          return {
+            entries: [
+              ...entries,
+              {
+                type: "compaction",
+                firstKeptEntryId: last.parentId,
+                summary: "Saved state",
+              },
+              {
+                type: "context_edit",
+                targetId: last.id,
+                replacement: { content: "Edited result" },
+              },
+              ...(withMessage
+                ? [
+                    {
+                      type: "custom_message" as const,
+                      customType: "notice",
+                      display: false,
+                      content: "Model input",
+                    },
+                  ]
+                : []),
+            ],
+          };
+        });
+        pi.on("turn_start", (_, ctx) => {
+          const cut = ctx.sessionManager
+            .getBranch()
+            .findLast((e) => e.type === "compaction");
+          if (!cut) return;
+          pi.setLabel(cut.id, "Checkpoint");
+          pi.setSessionName("Example");
+          pi.appendUsage({
+            kind: "test",
+            provider: "local",
+            model: "test",
+            usage: done().usage,
+          });
+          pi.setThinkingLevel(pi.getThinkingLevel() === "high" ? "low" : "high");
+        });
+      },
+      true,
+    );
+    await session.prompt("/insistent on");
+    await session.prompt("Do the work");
+    assert.equal(contexts.length, 2);
+    const saved = branch();
+    const cut = saved.findLastIndex((entry) => entry.type === "compaction");
+    assert.ok(cut >= 0);
+    const after = saved.slice(cut + 1, -1).map((entry) => entry.type);
+    assert.deepEqual(after, [
+      "context_edit",
+      ...(withMessage ? ["custom_message"] : []),
+      "label",
+      "session_info",
+      "usage",
+      "thinking_level_change",
+    ]);
+    const projected = JSON.stringify(contexts[1]);
+    assert.match(projected, /Saved state/);
+    assert.match(projected, /Edited result/);
+    assert.equal(projected.includes("Model input"), withMessage);
+    assert.equal(projected.match(/After compaction/g)?.length ?? 0, Number(!withMessage));
+    assert.doesNotMatch(JSON.stringify(saved), /After compaction/);
+  });
+}
+
+for (const notificationTurn of [2, 3]) {
+  test(`provider probe: a tool and a controlled compaction keep the Strata marker and the last available slot (notification on turn ${notificationTurn})`, async (t) => {
+    let turn = 0;
+    const { session, branch, notices } = await setup(
+      t,
+      [],
+      (pi) => {
+        pi.on("turn_end", ({ entries }) => {
+          if (turn !== 1) return;
+          return {
+            entries: [
+              ...entries,
+              { type: "compaction", firstKeptEntryId: null, summary: "Saved state" },
+            ],
+          };
+        });
+        pi.on("turn_start", async () => {
+          if (++turn !== notificationTurn) return;
+          const compactionEntry = branch().findLast((e) => e.type === "compaction");
+          assert.ok(compactionEntry);
+          await session.extensionRunner.emit({
+            type: "session_compact",
+            compactionEntry,
+            fromExtension: true,
+            reason: "threshold",
+            willRetry: false,
+          });
+        });
+      },
+      true,
+    );
+    const tags: string[] = [];
+    const requests = await chatTransport(
+      session,
+      (n, tag) => {
+        tags.push(tag);
+        if (n === 1) return { content: "", write: true };
+        return { content: n === 2 ? `Check\n${tag}` : "Verified" };
+      },
+      strata,
+    );
+    await session.prompt("/insistent on");
+    await session.prompt("/insistent limit 1");
+    await session.prompt("Begin");
+    assert.equal(turn, 3);
+    assert.ok(tags[0]);
+    assert.deepEqual(tags, [tags[0], tags[0], ""]);
+    assert.equal(requests.length, 3);
+    assert.match(JSON.stringify(requests[1]), /Saved state/);
+    assert.equal(JSON.stringify(requests[1]).match(/After compaction/g)?.length, 1);
+    for (const request of requests.slice(1))
+      assert.doesNotMatch(JSON.stringify(request), /write=1\/0|probe_write|probe\.txt/);
+    assert.match(JSON.stringify(requests[2]!.at(-1)), /remaining: 0/);
+    assert.equal(session.getLastAssistantText(), "Verified");
+    assert.doesNotMatch(JSON.stringify(branch()), /After compaction|<!--pi-insistent:/);
+    await session.prompt("/insistent status");
+    assert.match(notices.at(-1)!, /Proposed: 1 · resume observed: 1 · reply observed: 1/);
+    assert.match(notices.at(-1)!, /checkpoints: 1\b/);
+    assert.doesNotMatch(JSON.stringify(requests[2]!.at(-1)), /After compaction/);
+    assert.match(notices.at(-1)!, /Reserved: 1\/1/);
+  });
+}
+
+test("provider probe: two identical summaries are separate compactions but a retry only replays the second", async (t) => {
+  let armed = false;
+  let notifications = 0;
+  let second: SessionCompactEvent | undefined;
+  let repeated = false;
   const { session, branch, notices } = await setup(
     t,
     [],
     (pi) => {
-      pi.on("turn_end", ({ entries }) => {
-        if (pending || compacted) return;
-        pending = true;
-        return {
-          entries: [
-            ...entries,
-            { type: "compaction", firstKeptEntryId: null, summary: "Saved state" },
-          ],
-        };
+      pi.on("context_with_system", async ({ messages }) => {
+        if (notifications !== 2 || repeated) return;
+        repeated = true;
+        // Pi may have reported the first entry again. Replay that exact event.
+        assert.ok(second);
+        await session.extensionRunner.emit(second);
+        const reprojected = await session.extensionRunner.emitContext(
+          structuredClone(messages),
+        );
+        assert.deepEqual(reprojected, messages);
       });
-      pi.on("turn_start", async () => {
-        if (!pending) return;
-        const compactionEntry = branch().findLast((e) => e.type === "compaction");
-        assert.ok(compactionEntry);
-        compacted = true;
-        pending = false;
-        await session.extensionRunner.emit({
-          type: "session_compact",
-          compactionEntry,
-          fromExtension: true,
-          reason: "threshold",
-          willRetry: false,
-        });
+      pi.on("message_end", ({ message }) => {
+        if (message.role === "toolResult") armed = true;
+      });
+      pi.on("session_before_compact", ({ preparation }) => ({
+        compaction: {
+          firstKeptEntryId: preparation.firstKeptEntryId,
+          tokensBefore: preparation.tokensBefore,
+          summary: "Same state",
+        },
+      }));
+      pi.on("session_compact", (event) => {
+        armed = false;
+        notifications++;
+        if (notifications === 2) second = event;
       });
     },
     true,
+    "after",
   );
-  const tags: string[] = [];
+  session.setAutoRetryEnabled(true);
+  session.settingsManager.getCompactionSettings = () => ({
+    enabled: armed,
+    reserveTokens: 128000,
+    keepRecentTokens: 1,
+  });
   const requests = await chatTransport(
     session,
-    (n, tag) => {
-      tags.push(tag);
-      if (n === 1) return { content: "", write: true };
-      return { content: n === 2 ? `Check\n${tag}` : "Verified" };
+    (n) => {
+      if (n === 1 || n === 3) return { content: "", write: true };
+      if (n === 4) return { content: "", status: 503 };
+      return { content: "Done" };
     },
     strata,
   );
   await session.prompt("/insistent on");
-  await session.prompt("/insistent limit 1");
-  await session.prompt("Begin");
-  assert.ok(compacted && tags[0]);
-  assert.deepEqual(tags, [tags[0], tags[0], ""]);
-  assert.equal(requests.length, 3);
-  assert.match(JSON.stringify(requests[1]), /Saved state/);
-  assert.equal(JSON.stringify(requests[1]).match(/After compaction/g)?.length, 1);
-  assert.doesNotMatch(JSON.stringify(requests[1]), /probe_write/);
-  assert.match(JSON.stringify(requests[2]!.at(-1)), /remaining: 0/);
-  assert.equal(session.getLastAssistantText(), "Verified");
-  assert.doesNotMatch(JSON.stringify(branch()), /After compaction|<!--pi-insistent:/);
+  await session.prompt("First");
+  await session.prompt("Second");
   await session.prompt("/insistent status");
-  assert.match(notices.at(-1)!, /Proposed: 1 · resume observed: 1 · reply observed: 1/);
-  assert.match(notices.at(-1)!, /Reserved: 1\/1/);
+  assert.equal(requests.length, 5);
+  assert.equal(notifications, 3);
+  assert.ok(repeated);
+  assert.equal(branch().filter((e) => e.type === "compaction").length, 2);
+  assert.match(JSON.stringify(requests[1]), /After compaction/);
+  assert.match(JSON.stringify(requests[3]), /After compaction/);
+  assert.match(JSON.stringify(requests[3]), /Files changed/);
+  assert.deepEqual(requests[4], requests[3]);
+  assert.match(notices.at(-1)!, /checkpoints: 1\b/);
+  assert.match(notices.at(-1)!, /Proposed: 0/);
 });
 
 test("provider probe: an assignment from agent_settled is deferred and gets a fresh window after a recap", async (t) => {

@@ -108,7 +108,7 @@ export class AdaptiveTurn {
   private evidence?: ResponseEvidence;
   private diagnostic?: StrataEvidence;
   private notes = new Map<string, string>();
-  private retired?: ReadonlyMap<string, string>;
+  private readonly retired: ReadonlyMap<string, string>[] = [];
   private retry?: { key: string; suffix: string };
   private lastClock: number;
   private warned = false;
@@ -188,7 +188,7 @@ export class AdaptiveTurn {
     this.generation++;
     if (message.stopReason !== "error") {
       this.retry = undefined;
-      this.retired = undefined;
+      this.retired.length = 0;
     }
     const record = this.markerRecord(message);
     const reply = record?.message ?? message;
@@ -239,7 +239,8 @@ export class AdaptiveTurn {
     else this.stats[signal]++;
   }
 
-  private guidance(tail: Message, options: Projection, anchor?: string) {
+  private guidance(messages: Messages, options: Projection, anchor?: string) {
+    const tail = messages.at(-1)!;
     const { base, checkpoint, incremental, remaining, now } = options;
     this.stats.guidance++;
     if (remaining > 0) {
@@ -254,8 +255,12 @@ export class AdaptiveTurn {
     const seconds = (this.deadline - this.started) / 1000;
     guidance += `\nThe persistence window is ${seconds} seconds. This is a maximum, not a target. Started ${utc(this.started)}. Task deadline: ${utc(this.deadline)}.`;
     if (anchor && this.notes.has(anchor)) return guidance;
-    const key = anchor ?? `head:${tail.role}:${tail.timestamp}`;
-    if (!checkpoint && this.retry?.key === key) return guidance + this.retry.suffix;
+    // A trailing system update can be retried just like a tool result. The
+    // initial system prompt alone does not identify a request to replay.
+    const key =
+      messages.length > 1 ? (anchor ?? `head:${tail.role}:${tail.timestamp}`) : undefined;
+    if (key && !checkpoint && this.retry?.key === key)
+      return guidance + this.retry.suffix;
     const lines: string[] = [];
     if (checkpoint) {
       this.stats.checkpoints++;
@@ -281,7 +286,7 @@ export class AdaptiveTurn {
     // the warning threshold before the next genuine tool boundary.
     const suffix =
       !anchor && lines.length ? `\nTime: ${utc(now)}. ${lines.join("\n")}` : "";
-    if (tail.role !== "system") this.retry = { key, suffix };
+    this.retry = key ? { key, suffix } : undefined;
     return guidance + suffix;
   }
 
@@ -294,8 +299,7 @@ export class AdaptiveTurn {
     const anchor = anchorFor(previous)!;
     const note = notes.get(anchor);
     if (!note) return;
-    if (entry.role === "system" && entry.sections === undefined && entry.content === note)
-      return anchor;
+    if (entry.role === "system" && entry.content === note) return anchor;
     if (
       entry.role === "custom" &&
       entry.customType === CHECKPOINT &&
@@ -306,6 +310,17 @@ export class AdaptiveTurn {
       return anchor;
   }
 
+  // Another handler can insert system updates between a result and our note.
+  // Look past those updates only, without moving the note or any tool changes.
+  private displacedCheckpoint(messages: Messages, toolIndex: number) {
+    let i = toolIndex + 1;
+    while (messages[i]?.role === "system") {
+      const next = messages[++i];
+      if (next && this.checkpointAnchor(next, messages[toolIndex])) return true;
+    }
+    return false;
+  }
+
   project(messages: Messages, head: SystemMessage, options: Projection) {
     this.startAttempt();
     this.resumes.project(messages);
@@ -314,26 +329,38 @@ export class AdaptiveTurn {
     this.offering = active && options.remaining > 0;
     if (options.compacted || !active) {
       if (this.notes.size) {
-        this.retired = this.notes;
+        this.retired.push(this.notes);
         this.notes = new Map();
       }
       this.retry = undefined;
       this.warned = false;
     }
-    // A retry can supply the same already projected input again. Until a
-    // reply arrives, remove only the previous window's exact checkpoints.
-    const retired = this.retired;
-    if (retired)
-      messages = messages.filter(
-        (m, i, all) => !this.checkpointAnchor(m, all[i - 1], retired),
-      );
+    // A retry can reuse either side of a compaction, even after expiry.
+    // Recognize both sets of exact checkpoints until a reply arrives.
+    if (this.retired.length) {
+      let prior: Message | undefined;
+      messages = messages.flatMap((m) => {
+        const previous = prior;
+        if (m.role !== "system") prior = m;
+        if (!this.retired.some((notes) => this.checkpointAnchor(m, previous, notes)))
+          return [m];
+        // Retire only our text. Another handler may have attached tool or
+        // prompt changes to this same system message.
+        if (m.role === "system" && (m.toolsAdded || m.toolsRemoved || m.sections))
+          return [{ ...m, content: "" }];
+        return [];
+      });
+    }
     const tail = messages.at(-1)!;
     // Re-projecting a context that already contains our checkpoint must
     // address the same tool batch, including on a late retry.
     const anchor =
       anchorFor(tail, this.resumes.at(messages, messages.length - 1)?.remaining) ??
-      this.checkpointAnchor(tail, messages.at(-2));
-    const guidance = active ? this.guidance(tail, options, anchor) : options.base;
+      this.checkpointAnchor(
+        tail,
+        messages.findLast((m, i) => i < messages.length - 1 && m.role !== "system"),
+      );
+    const guidance = active ? this.guidance(messages, options, anchor) : options.base;
     const sections = { ...head.sections, pi_insistent: guidance };
     const projected: Messages = [{ ...head, sections }];
     const start = messages.findLastIndex(
@@ -358,7 +385,7 @@ export class AdaptiveTurn {
       projected.push(m);
       if (i < start || m.role !== "toolResult") continue;
       const note = this.notes.get(anchorFor(m)!);
-      if (!note) continue;
+      if (!note || this.displacedCheckpoint(messages, i)) continue;
       // Flat adapters fold later system messages into the head. Use a labeled,
       // request-only checkpoint after the batch instead. Never edit tool output.
       const next = messages[i + 1];

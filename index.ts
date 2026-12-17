@@ -1,7 +1,9 @@
 import type {
   BeforeAgentStartCustomEvent,
+  ContextWithSystemEvent,
   ExtensionAPI,
   ExtensionContext,
+  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { compatible, loadPolicy, PERSISTENT_EFFORT } from "./src/codex.ts";
 import { CONTINUATION, Run } from "./src/run.ts";
@@ -26,6 +28,37 @@ const NAME = "pi-insistent";
 const SESSION_MESSAGE = "session-message";
 const REPORT =
   /^(?:status|progress|update|result|done|blocked|error|found|ack|ok)(?:\s*:|$)/i;
+
+// These entries add no new message. A custom_message still reaches the model
+// even with display set to false. A model change closes the run.
+const SESSION_METADATA = new Set<SessionEntry["type"]>([
+  "custom",
+  "context_edit",
+  "label",
+  "session_info",
+  "usage",
+  "thinking_level_change",
+]);
+
+// Pi commits turn_end drafts without a session_compact notification. Match
+// the saved summary on the active branch, stopping at any intervening message.
+function committedCompaction(
+  manager: ExtensionContext["sessionManager"],
+  messages: ContextWithSystemEvent["messages"],
+) {
+  let entry = manager.getLeafEntry();
+  while (entry?.parentId && SESSION_METADATA.has(entry.type))
+    entry = manager.getEntry(entry.parentId);
+  if (entry?.type !== "compaction") return;
+  const summary = messages.findLast((m) => m.role === "compactionSummary");
+  if (
+    summary &&
+    summary.timestamp === Date.parse(entry.timestamp) &&
+    summary.tokensBefore === entry.tokensBefore &&
+    summary.summary === entry.summary
+  )
+    return entry.id;
+}
 
 // send_to_session has no task/report field. Keep plain assignments working, but
 // let senders mark informational replies without starting a persistence window.
@@ -213,6 +246,14 @@ export default function insistent(pi: ExtensionAPI) {
       if (run === active) finish(current, reason);
     }
     let initialRole: "user" | "custom" | undefined = event.messageType;
+    // Pi can report a different ID than the committed entry when summaries
+    // repeat. Either ID may recur before the next request.
+    const compactions = active.adaptive ? new Set<string>() : undefined;
+    function noteCompaction(id: string) {
+      if (run !== active || compactions?.has(id)) return;
+      compactions?.add(id);
+      run.compacted = true;
+    }
     footer(ctx);
 
     // Attach the actionable boundary only while needed. Even a no-op handler
@@ -232,15 +273,21 @@ export default function insistent(pi: ExtensionAPI) {
         if (message.role === "toolResult")
           run.noteTool(message.toolName, message.isError);
       }),
-      pi.on("session_compact", () => {
-        if (run === active) run.compacted = true;
-      }),
+      pi.on("session_compact", ({ compactionEntry }) =>
+        noteCompaction(compactionEntry.id),
+      ),
       pi.on("session_compact_failed", (_, current) =>
         close(current, "compaction failed"),
       ),
       pi.on("model_select", (_, current) => close(current, "model changed")),
       pi.on("context_with_system", ({ messages }, current) => {
         if (run !== active || current.signal?.aborted) return;
+        // Pi 1.10 may notify with an earlier entry that has the same summary.
+        // Resolve the current ID even if the notification already arrived.
+        if (run.adaptive && run.lastAssistant !== undefined) {
+          const id = committedCompaction(current.sessionManager, messages);
+          if (id) noteCompaction(id);
+        }
         const compat = current.model?.compat;
         const incremental =
           !!compat &&
