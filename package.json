@@ -1,6 +1,6 @@
 {
   "name": "@magiusche/pi-insistent",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Adaptive Persistence for AI Agent",
   "type": "module",
   "license": "MIT",

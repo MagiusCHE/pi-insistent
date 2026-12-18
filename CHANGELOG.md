@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-18
+
 - Tie Adaptive compaction reminders to the summary in the request. Keep them through unrelated system updates on retry and retire them when another extension replaces the summary, even at the same timestamp.
 - Prevent a marker-based restart when Strata returns a standalone tool call as text without a warning. Keep native signals and normal tool handling unchanged.
 - Match each Adaptive continuation to the cleaned assistant reply and its request attempt. Reject changed identities and conflicting Responses events. Read text phases only on adapters with Pi's Responses signature format.
