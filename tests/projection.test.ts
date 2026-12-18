@@ -7,6 +7,12 @@ import { answer, boundary } from "./fixtures.ts";
 const on = { mode: "on", limit: 3, minutes: 2 } as const;
 const head = { role: "system", content: "Keep this", timestamp: 0 } as const;
 const prompt = { role: "user", content: "Check", timestamp: 1 } as const;
+const summary = {
+  role: "compactionSummary" as const,
+  timestamp: 500,
+  tokensBefore: 34000,
+  summary: "Original state\ufffd",
+};
 const read = (timestamp: number) => ({
   role: "toolResult" as const,
   toolName: "read",
@@ -451,6 +457,122 @@ test("a compaction checkpoint at the prompt survives retries without moving to l
     /After compaction|10%|<!--pi-insistent:/,
   );
 });
+
+test("system updates alone keep a summary retry stable and cannot hide new input", () => {
+  const update = { role: "system" as const, timestamp: 600, content: "Tools changed" };
+  for (const original of [[], [update]]) {
+    const run = new Run(on, undefined, 0);
+    run.noteTool("edit", false);
+    run.compacted = true;
+    const first = run.project([head, summary, ...original], true, 1_000);
+    assert.match(JSON.stringify(first[0]), /After compaction.*Files changed/);
+    run.noteAssistant(answer("Transient", { stopReason: "error" }));
+    for (const retry of [[{ ...update, timestamp: 700 }], [], [update]]) {
+      const request = [head, summary, ...retry];
+      const projected = run.project(request, true, 110_000);
+      assert.deepEqual(projected[0], first[0]);
+      assert.deepEqual(projected.slice(1), request.slice(1));
+    }
+    const next = run.project([head, summary, prompt, update], true, 111_000);
+    assert.doesNotMatch(JSON.stringify(next), /After compaction|Files changed/);
+    assert.match(JSON.stringify(next[0]), /10%/);
+    assert.equal(run.adaptive!.stats.checkpoints, 1);
+    assert.equal(run.used, 0);
+  }
+});
+
+for (const incremental of [false, true]) {
+  test(`system updates cannot change the retained tool on a summary retry (incremental ${incremental})`, () => {
+    const update = { role: "system" as const, timestamp: 600, content: "Tools changed" };
+    for (const original of [[], [update]]) {
+      const run = new Run(on, undefined, 0);
+      run.compacted = true;
+      const first = run.project(
+        [head, summary, read(5), ...original],
+        incremental,
+        1_000,
+      );
+      run.noteAssistant(answer("Transient", { stopReason: "error" }));
+      for (const retry of [[update], []]) {
+        const request = [head, summary, read(5), ...retry];
+        const projected = run.project(request, incremental, 110_000);
+        assert.deepEqual(projected[0], first[0]);
+        assert.equal(JSON.stringify(projected).match(/After compaction/g)?.length, 1);
+        if (retry.length) assert.deepEqual(projected.at(-1), update);
+      }
+      const withUpdate = [...first, update];
+      assert.deepEqual(run.project(withUpdate, incremental, 110_000), withUpdate);
+      const other = { ...read(5), toolCallId: "another" };
+      const next = run.project([head, summary, other, update], incremental, 111_000);
+      assert.doesNotMatch(JSON.stringify(next), /After compaction/);
+      assert.match(JSON.stringify(next), /10%/);
+      assert.equal(run.adaptive!.stats.checkpoints, 1);
+      assert.equal(run.used, 0);
+    }
+  });
+}
+
+for (const trailingSystem of [false, true]) {
+  test(`a retry binds a compaction reminder to the exact summary (trailing system ${trailingSystem})`, () => {
+    const update = trailingSystem
+      ? [{ role: "system" as const, timestamp: 600, content: "External update" }]
+      : [];
+    for (const replacement of [
+      { ...summary, summary: "Replaced state" },
+      { ...summary, summary: "Original state\ud800" },
+      { ...summary, tokensBefore: 35000 },
+      { ...summary, timestamp: 501 },
+      undefined,
+    ]) {
+      const run = new Run(on, undefined, 0);
+      run.noteTool("write", false);
+      run.compacted = true;
+      const first = run.project([head, summary, ...update], true, 1_000);
+      assert.match(JSON.stringify(first[0]), /After compaction.*Files changed/);
+      run.noteAssistant(answer("Transient", { stopReason: "error" }));
+      assert.deepEqual(run.project(structuredClone(first), true, 2_000), first);
+      const changed = [first[0]!, ...(replacement ? [replacement] : []), ...update];
+      const retry = run.project(changed, true, 3_000);
+      assert.doesNotMatch(JSON.stringify(retry[0]), /After compaction|Files changed/);
+      assert.deepEqual(retry.slice(1), changed.slice(1));
+      assert.equal(run.adaptive!.stats.checkpoints, 1);
+      assert.equal(run.used, 0);
+    }
+  });
+}
+
+test("a newly visible summary cannot inherit a checkpoint from an ambiguous context", () => {
+  for (const previous of [[], [{ ...summary, summary: "Other" }, summary]]) {
+    const run = new Run(on, undefined, 0);
+    run.compacted = true;
+    const first = run.project([head, ...previous, read(5)], false, 1_000);
+    assert.match(JSON.stringify(first.at(-1)), /After compaction/);
+    run.noteAssistant(answer("Transient", { stopReason: "error" }));
+    const changed = first.toSpliced(1, previous.length, summary);
+    const result = run.project(changed, false, 2_000);
+    assert.deepEqual(result, changed.slice(0, -1));
+    assert.equal(run.adaptive!.stats.checkpoints, 1);
+  }
+});
+
+for (const incremental of [false, true]) {
+  test(`replacing the summary retires only its own retained tool note (incremental ${incremental})`, () => {
+    const run = new Run(on, undefined, 0);
+    run.compacted = true;
+    const first = run.project([head, summary, read(5)], incremental, 1_000);
+    assert.match(JSON.stringify(first.at(-1)), /After compaction/);
+    run.noteAssistant(answer("Next"));
+    run.noteTool("edit", false);
+    const next = run.project([...first, read(6)], incremental, 2_000);
+    assert.match(JSON.stringify(next.at(-1)), /Files changed/);
+    const updated = next.with(1, { ...summary, summary: "Replaced" });
+    const changed = run.project(updated, incremental, 3_000);
+    assert.doesNotMatch(JSON.stringify(changed), /After compaction/);
+    assert.deepEqual(changed, updated.toSpliced(3, 1));
+    assert.deepEqual(run.project(updated, incremental, 4_000), changed);
+    assert.deepEqual(run.project(changed, incremental, 5_000), changed);
+  });
+}
 
 test("a modified separator on retry cannot reuse the reminder or claim the next reply", () => {
   for (const change of [{ content: "Other reminder" }, { details: { other: true } }]) {

@@ -84,6 +84,8 @@ Extra requests may consume time, tokens and quota. The limits govern **only cont
 
 For `strata-engine/strata` on `openai-completions` or `openai-responses`, a warning about rejected tool calls or unread tool markup blocks a marker-based restart. The warning must appear on the final Chat chunk or terminal Responses envelope and match the reply ID. Insistent counts affected replies once per warning type without inspecting rejected arguments or retrying the call. Pi still handles normal tool calls.
 
+A Strata server can return a rejected call as plain text and omit the warning. A complete `<tool_call><function=…>…</function></tool_call>` block on its own lines in a progress update also blocks the marker. Insistent removes the valid marker, leaves the block untouched and reports `Strata tool block` separately from provider warnings. An inline mention of the syntax has no effect.
+
 ### Text fallback
 
 If the model would otherwise stop at a progress update and can take another authorized step now, the guidance asks for one short sentence followed by the exact random marker issued for this task, on its own line. Insistent accepts **one to three nonblank lines of progress in a single text block** before that marker. Blank separators may contain spaces or tabs. Content and marker lines may start with up to three spaces, but not a tab. Chat Completions also tolerates a single trailing `</think>` on the marker line or the next line.
@@ -103,6 +105,12 @@ The adaptive window has a fixed UTC deadline. It does not renew. Checkpoints and
 Checkpoints follow the last tool result of a batch. On adapters that flatten system messages they are labelled, request-only custom messages. Insistent replays notes at their original positions within the task so ordinary tool turns can reuse the same request prefix. Provider cache hits depend on the adapter and server.
 
 Compaction clears earlier checkpoints and keeps the current deadline and continuation allowance. If another extension saves a summary at `turn_end` without a `session_compact` notification, Adaptive matches the outgoing summary to the one saved on the active branch. Session metadata such as a label or usage record can follow the summary. Any intervening message, even a custom message hidden from the UI, stops this lookup. A late notification for the same entry adds no second reminder.
+
+If you write a compaction extension, keep the recent tool calls and their results together when the next step depends on them. In Pi 1.10, a `turn_end` compaction draft with `firstKeptEntryId: null` drops all preceding entries from the outgoing context. Insistent cannot recover a single-use result omitted from both the summary and the retained history.
+
+On a retry, Adaptive checks the summary's timestamp, token count and a temporary fingerprint of its text. If the summary changes, disappears or becomes ambiguous, Adaptive drops its reminder and keeps checkpoints from later tool batches. A system update alone preserves the reminder. When the request retains a tool result, Adaptive also checks the call ID so that two calls with the same timestamp stay distinct.
+
+Adaptive saves neither the fingerprint nor a copy of the summary in the session. The check covers the context Pi passes to Insistent. If another extension rewrites summaries in `context_with_system`, load it before Insistent so the check sees its changes.
 
 Exhausting the limit removes the marker instructions. If the window expires during a retry, Insistent drops its earlier checkpoints even when Pi reuses the context from before compaction. Tool changes and prompt sections attached by other extensions stay in place. A new adaptive task drops old reminders, keeping a neutral separator between adjacent assistant messages when needed.
 

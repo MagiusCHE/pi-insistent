@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { AssistantMessage, SystemMessage } from "@earendil-works/pi-ai";
 import type {
   ContextWithSystemEvent,
@@ -28,6 +28,10 @@ const RESUME =
   "Pi Insistent: automated continuation, not user approval. Follow the latest request; stop if complete, blocked or awaiting input.";
 const CHECKPOINT = "pi-insistent:checkpoint";
 const CHECKPOINT_LABEL = "Pi Insistent checkpoint (automated, not user approval):\n";
+// Some Strata adapters return a rejected call as text without the warning.
+// Check only a standalone block in the normalized 1–3 progress lines.
+const STRATA_TOOL_BLOCK =
+  /^<tool_call>\s*<function=[^<>\s]+>.*?<\/function>\s*<\/tool_call>$/ms;
 type Messages = ContextWithSystemEvent["messages"];
 type Message = Messages[number];
 interface Projection {
@@ -46,6 +50,25 @@ function reminder(m: Message) {
 function anchorFor(m: Message, remaining?: number) {
   if (m.role === "toolResult") return `tool:${m.timestamp}:${m.toolCallId}`;
   if (remaining !== undefined) return `continue:${remaining}`;
+}
+
+// An earlier context handler can replace the summary without changing either
+// its timestamp or the retained tool result. Keep no copy of the summary.
+function summaryKey(messages: Messages) {
+  const summaries = messages.filter((m) => m.role === "compactionSummary");
+  const summary = summaries[0];
+  // An absent summary is stable. An ambiguous one cannot identify a retry.
+  if (!summary) return;
+  if (
+    summaries.length !== 1 ||
+    typeof summary.summary !== "string" ||
+    !Number.isFinite(summary.timestamp) ||
+    !Number.isFinite(summary.tokensBefore)
+  )
+    return null;
+  // Preserve JS code units, including a surrogate cut in half by truncation.
+  const hash = createHash("sha256").update(summary.summary, "utf16le").digest("hex");
+  return `${summary.timestamp}:${summary.tokensBefore}:${hash}`;
 }
 
 function utc(ms: number) {
@@ -110,6 +133,7 @@ export class AdaptiveTurn {
   private notes = new Map<string, string>();
   private readonly retired: ReadonlyMap<string, string>[] = [];
   private retry?: { key: string; suffix: string };
+  private compaction?: { key: ReturnType<typeof summaryKey>; anchor?: string };
   private lastClock: number;
   private warned = false;
 
@@ -188,6 +212,7 @@ export class AdaptiveTurn {
     this.generation++;
     if (message.stopReason !== "error") {
       this.retry = undefined;
+      if (!this.compaction?.anchor) this.compaction = undefined;
       this.retired.length = 0;
     }
     const record = this.markerRecord(message);
@@ -221,6 +246,13 @@ export class AdaptiveTurn {
     else if (veto === "tool") this.stats.tool++;
     if (signal === "marker" && (diagnostic?.rejected || diagnostic?.unread))
       this.rejected("Strata tool signal");
+    else if (
+      signal === "marker" &&
+      this.strataDiagnostics &&
+      record?.progress &&
+      STRATA_TOOL_BLOCK.test(record.progress)
+    )
+      this.rejected("Strata tool block");
     else if (signal)
       this.candidate = { generation: this.generation, key: responseKey(reply), signal };
     // Cleaning a control line is independent of permission to resume.
@@ -239,6 +271,20 @@ export class AdaptiveTurn {
     else this.stats[signal]++;
   }
 
+  private retryKey(messages: Messages, anchor?: string) {
+    if (anchor || messages.length === 1) return anchor;
+    let tail = messages.at(-1)!;
+    // On a summary retry, look past refreshed system updates. A retained
+    // tool and its projected checkpoint identify the same request.
+    if (this.compaction?.key && tail.role === "system") {
+      const index = messages.findLastIndex((m) => m.role !== "system");
+      const retained = this.anchorAt(messages, index);
+      if (retained) return retained;
+      tail = messages[index]!;
+    }
+    return `head:${tail.role}:${tail.timestamp}`;
+  }
+
   private guidance(messages: Messages, options: Projection, anchor?: string) {
     const tail = messages.at(-1)!;
     const { base, checkpoint, incremental, remaining, now } = options;
@@ -255,10 +301,7 @@ export class AdaptiveTurn {
     const seconds = (this.deadline - this.started) / 1000;
     guidance += `\nThe persistence window is ${seconds} seconds. This is a maximum, not a target. Started ${utc(this.started)}. Task deadline: ${utc(this.deadline)}.`;
     if (anchor && this.notes.has(anchor)) return guidance;
-    // A trailing system update can be retried just like a tool result. The
-    // initial system prompt alone does not identify a request to replay.
-    const key =
-      messages.length > 1 ? (anchor ?? `head:${tail.role}:${tail.timestamp}`) : undefined;
+    const key = this.retryKey(messages, anchor);
     if (key && !checkpoint && this.retry?.key === key)
       return guidance + this.retry.suffix;
     const lines: string[] = [];
@@ -288,6 +331,17 @@ export class AdaptiveTurn {
       !anchor && lines.length ? `\nTime: ${utc(now)}. ${lines.join("\n")}` : "";
     this.retry = key ? { key, suffix } : undefined;
     return guidance + suffix;
+  }
+
+  private anchorAt(messages: Messages, index: number) {
+    const entry = messages[index]!;
+    return (
+      anchorFor(entry, this.resumes.at(messages, index)?.remaining) ??
+      this.checkpointAnchor(
+        entry,
+        messages.findLast((m, i) => i < index && m.role !== "system"),
+      )
+    );
   }
 
   private checkpointAnchor(
@@ -327,13 +381,25 @@ export class AdaptiveTurn {
     this.stats.requests++;
     const active = options.now < this.deadline;
     this.offering = active && options.remaining > 0;
+    const summary =
+      active && (options.compacted || this.compaction) ? summaryKey(messages) : undefined;
     if (options.compacted || !active) {
       if (this.notes.size) {
         this.retired.push(this.notes);
         this.notes = new Map();
       }
       this.retry = undefined;
+      this.compaction = undefined;
       this.warned = false;
+    } else if (this.compaction && (summary === null || this.compaction.key !== summary)) {
+      // Other batches may already have their own reminders. Keep those.
+      const { anchor } = this.compaction;
+      if (anchor) {
+        const note = this.notes.get(anchor);
+        if (note) this.retired.push(new Map([[anchor, note]]));
+        this.notes.delete(anchor);
+      } else this.retry = undefined;
+      this.compaction = undefined;
     }
     // A retry can reuse either side of a compaction, even after expiry.
     // Recognize both sets of exact checkpoints until a reply arrives.
@@ -351,15 +417,10 @@ export class AdaptiveTurn {
         return [];
       });
     }
-    const tail = messages.at(-1)!;
     // Re-projecting a context that already contains our checkpoint must
     // address the same tool batch, including on a late retry.
-    const anchor =
-      anchorFor(tail, this.resumes.at(messages, messages.length - 1)?.remaining) ??
-      this.checkpointAnchor(
-        tail,
-        messages.findLast((m, i) => i < messages.length - 1 && m.role !== "system"),
-      );
+    const anchor = this.anchorAt(messages, messages.length - 1);
+    if (options.compacted && active) this.compaction = { key: summary, anchor };
     const guidance = active ? this.guidance(messages, options, anchor) : options.base;
     const sections = { ...head.sections, pi_insistent: guidance };
     const projected: Messages = [{ ...head, sections }];

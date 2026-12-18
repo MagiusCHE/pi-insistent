@@ -1841,6 +1841,73 @@ for (const notificationTurn of [2, 3]) {
   });
 }
 
+for (const retain of [false, true])
+  for (const replace of [false, true]) {
+    test(`provider probe: a retry after a silent compaction uses the matching summary (retained tool ${retain}, replaced ${replace})`, async (t) => {
+      let retry = false;
+      const { session, branch, notices } = await setup(
+        t,
+        [],
+        (pi) => {
+          pi.on("turn_end", ({ toolResults, entries }, ctx) => {
+            if (!toolResults.length) return;
+            const last = ctx.sessionManager.getLeafEntry();
+            assert.ok(last?.type === "message" && last.message.role === "toolResult");
+            return {
+              entries: [
+                ...entries,
+                {
+                  type: "compaction",
+                  firstKeptEntryId: retain ? last.parentId : null,
+                  summary: "First summary",
+                },
+              ],
+            };
+          });
+          pi.on("context_with_system", ({ messages }) => {
+            if (!retry || !replace) return;
+            return {
+              messages: messages.map((m) =>
+                m.role === "compactionSummary" ? { ...m, summary: "New summary" } : m,
+              ),
+            };
+          });
+        },
+        true,
+      );
+      session.setAutoRetryEnabled(true);
+      const requests = await chatTransport(
+        session,
+        (n) => {
+          if (n === 1) return { content: "", write: true };
+          if (n === 2) {
+            retry = true;
+            return { content: "", status: 503 };
+          }
+          return { content: "Done" };
+        },
+        strata,
+      );
+      await session.prompt("/insistent on");
+      await session.prompt("First");
+      assert.equal(requests.length, 3);
+      assert.match(JSON.stringify(requests[1]), /After compaction/);
+      assert.match(JSON.stringify(requests[1]), /First summary/);
+      for (const request of requests.slice(1))
+        assert.equal(request.filter((m) => m.role === "tool").length, Number(retain));
+      if (replace) {
+        assert.match(JSON.stringify(requests[2]), /New summary/);
+        assert.doesNotMatch(
+          JSON.stringify(requests[2]),
+          /After compaction|Files changed/,
+        );
+      } else assert.deepEqual(requests[2], requests[1]);
+      assert.doesNotMatch(JSON.stringify(branch()), /After compaction|New summary/);
+      await session.prompt("/insistent status");
+      assert.match(notices.at(-1)!, /Proposed: 0/);
+    });
+  }
+
 test("provider probe: two identical summaries are separate compactions but a retry only replays the second", async (t) => {
   let armed = false;
   let notifications = 0;
@@ -2231,6 +2298,83 @@ for (const field of [
     });
   }
 }
+
+const compactCall =
+  "<tool_call><function=unavailable><parameter=q>example</parameter></function></tool_call>";
+
+for (const api of ["Chat", "Responses"]) {
+  test(`provider probe: Strata ${api} blocks a marker next to a standalone tool block without a warning`, async (t) => {
+    const { session, branch, notices } = await setup(t, []);
+    const text = `Checking.\n${compactCall}`;
+    const requests =
+      api === "Chat"
+        ? await chatTransport(
+            session,
+            (n, tag) => ({ content: n === 1 ? `${text}\n${tag}` : "Extra" }),
+            strata,
+          )
+        : await responsesTransport(session, [{ marker: true, text }, {}], strata);
+    await session.prompt("/insistent on");
+    await session.prompt("Verify");
+    await session.prompt("/insistent status");
+    assert.equal(requests.length, 1);
+    assert.equal(session.getLastAssistantText(), text);
+    assert.doesNotMatch(
+      JSON.stringify(branch()),
+      /<!--pi-insistent:|pi-insistent:continue/,
+    );
+    const status = notices.at(-1)!;
+    assert.match(status, /Proposed: 0 · resume observed: 0/);
+    assert.match(status, /1 detected · 0 accepted · 1 rejected \(Strata tool block: 1\)/);
+    assert.match(status, /Strata: 0 rejected calls · 0 unread markup/);
+    assert.doesNotMatch(status, /unavailable|example/);
+  });
+}
+
+test("provider probe: a standalone Strata tool block never double-counts a provider warning", async (t) => {
+  const { session, notices } = await setup(t, []);
+  await session.prompt("/insistent on");
+  const text = "  <tool_call>\r\n<function=x></function>\r\n</tool_call>";
+  for (const warned of [false, true]) {
+    const extra = warned ? { strata_rejected_tool_calls: [{ name: "x" }] } : {};
+    const requests = await responsesTransport(
+      session,
+      [{ marker: true, text, extra }],
+      strata,
+    );
+    await session.prompt("Verify");
+    await session.prompt("/insistent status");
+    assert.equal(requests.length, 1);
+    const status = notices.at(-1)!;
+    const reason = warned ? "Strata tool signal" : "Strata tool block";
+    assert.ok(status.includes(`1 rejected (${reason}: 1)`), status);
+    assert.ok(status.includes(`Strata: ${Number(warned)} rejected calls`), status);
+  }
+});
+
+test("provider probe: standalone Strata tool blocks only veto fallback on the matching profile", async (t) => {
+  const { session, notices } = await setup(t, []);
+  await session.prompt("/insistent on");
+  for (const [target, text, fields, signal] of [
+    [{ ...strata, provider: "other" }, compactCall, {}, "marker"],
+    [{ ...strata, id: "other" }, compactCall, {}, "marker"],
+    [strata, `Checking ${compactCall} rendering.`, {}, "marker"],
+    [strata, "Checking the <tool_call> syntax.", {}, "marker"],
+    [strata, compactCall, { end_turn: false }, "endTurn"],
+    [strata, compactCall, { phase: "commentary" }, "commentary"],
+  ] as const) {
+    const requests = await responsesTransport(
+      session,
+      [{ text, marker: true, ...fields }, {}],
+      target,
+    );
+    await session.prompt("Check");
+    await session.prompt("/insistent status");
+    assert.equal(requests.length, 2);
+    assert.ok(notices.at(-1)!.includes(`${signal} 1`));
+    assert.doesNotMatch(notices.at(-1)!, /Strata tool block/);
+  }
+});
 
 test("provider probe: Strata Responses warnings require the exact target and an ID, and only veto fallback markers", async (t) => {
   const { session, notices } = await setup(t, []);

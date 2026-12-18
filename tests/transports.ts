@@ -122,6 +122,7 @@ export async function chatTransport(
 }
 
 interface ResponseTurn {
+  text?: string;
   phase?: "commentary" | "final_answer";
   end_turn?: boolean;
   splitMarker?: boolean;
@@ -150,7 +151,15 @@ export async function responsesTransport(
       fetch: async (_url, init) => {
         requests.push(JSON.parse(init!.body as string));
         const id = requests.length;
-        const { phase, end_turn, splitMarker, noId, marker, extra } = turns[id - 1] ?? {};
+        const {
+          phase,
+          end_turn,
+          splitMarker,
+          noId,
+          marker,
+          extra,
+          text = `Report ${id}`,
+        } = turns[id - 1] ?? {};
         const responseId = noId ? undefined : `resp_${id}`;
         const tag = JSON.stringify(requests.at(-1)).match(
           /<!--pi-insistent:continue:[a-f0-9]+-->/,
@@ -165,7 +174,7 @@ export async function responsesTransport(
           content: [
             {
               type: "output_text",
-              text: marker ? `Report ${id}\n${tag}` : `Report ${id}`,
+              text: marker ? `${text}\n${tag}` : text,
             },
           ],
         };
